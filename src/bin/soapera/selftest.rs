@@ -153,6 +153,8 @@ fn act(g: &mut Game, what: &str, arg: &str) {
             let [who, to, name] = v[..] else { panic!("“放”要写成 谁>打谁>特效名") };
             g.core.w.lock().note("特效", who, to, "", name, true);
         }
+        // 让剧组的一个人埋头干活：编剧、道具组、配音组、特效组
+        "活" => drop(g.core.begin(arg, "自测", false)),
         "忙" => g.core.w.lock().jobs.push((arg.into(), false)),
         "停" => g.core.w.lock().stopped = Some(arg.into()),
         "幕" => g.core.w.lock().curtain = arg == "合",

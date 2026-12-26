@@ -133,10 +133,12 @@ pub fn call(core: &Core, who: &Who, name: &str, a: &Value) -> Out {
             if me.is_empty() {
                 return Err("要写 name".into());
             }
-            let mut layers = crate::magic::mend(&a["layers"])?;
+            let layers = crate::magic::mend(&a["layers"])?;
             let mut w = core.w.lock();
-            // 没画过的图放不了，那一层就不要了
-            layers.as_array_mut().unwrap().retain(|l| l["type"] != "图" || w.art.contains_key(st(l, "of")));
+            // 打出去的东西没画出来，这招就看不出是什么，叫他补上
+            if !layers.as_array().unwrap().iter().all(|l| crate::magic::drawn(l, &|n| w.art.contains_key(n))) {
+                return Err("“图”那一层没有画：在 px 里自己画（一行一串字符，数字 1 到 4 是第几个颜色，. 是空的，最大 48×48），画好整个再交一遍".into());
+            }
             for l in layers.as_array().unwrap().iter().filter(|l| l["type"] == "音效") {
                 core.sound.noise(st(l, "sound"), l["secs"].as_f64().unwrap_or(1.5));
             }

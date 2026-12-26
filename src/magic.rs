@@ -3,18 +3,22 @@ use crate::art::{C, Canvas};
 use serde_json::Value;
 use std::f32::consts::TAU;
 
+/// 描边、影子的深色
+const INK: C = [30, 18, 26];
+/// 每一种都认得的：来几个、隔几秒一个、落点散开多远
+const EVERY: [&str; 7] = ["type", "from", "secs", "colors", "many", "gap", "wide"];
 /// 每层的种类，和这一种认得的项
 const KINDS: &[(&str, &[&str])] = &[
     (
         "粒子",
         &[
             "at", "shape", "count", "burst", "life", "speed", "angle", "spread", "gravity", "drag", "radius", "orbit",
-            "size",
+            "size", "arc",
         ],
     ),
-    ("飞弹", &["size", "arc"]),
-    ("图", &["of", "at", "arc", "spin", "aim"]),
-    ("光晕", &["at", "size", "pulse", "alpha"]),
+    ("飞弹", &["at", "size", "arc"]),
+    ("图", &["of", "px", "at", "arc", "spin", "aim", "size"]),
+    ("光晕", &["at", "size", "pulse", "alpha", "arc"]),
     ("描边", &["pulse", "alpha"]),
     ("染色", &["pulse", "alpha"]),
     ("圈", &["at", "size", "width", "flat"]),
@@ -24,7 +28,7 @@ const KINDS: &[(&str, &[&str])] = &[
     ("闪", &[]),
     ("音效", &["sound", "secs"]),
 ];
-const PLACES: [&str; 6] = ["身上", "脚下", "头顶", "目标", "路上", "满场"];
+const PLACES: [&str; 8] = ["身上", "脚下", "头顶", "目标", "路上", "天降", "地冒", "满场"];
 const SHAPES: [&str; 6] = ["点", "圆", "星", "烟", "火", "线"];
 
 /// 现成的几套颜色，从亮到暗，写个名字就行
@@ -59,11 +63,12 @@ pub fn mend(layers: &Value) -> Result<Value, String> {
     v.retain_mut(|l| {
         let kind = l["type"].as_str().unwrap_or("").to_string();
         let Some((_, keys)) = KINDS.iter().find(|k| k.0 == kind) else { return false };
-        let bare = !["震", "闪", "音效", "图"].contains(&kind.as_str()) && colours(l).is_empty();
+        let drawn = !rows(l).is_empty();
+        let bare = (drawn || !["震", "闪", "音效", "图"].contains(&kind.as_str())) && colours(l).is_empty();
         let Some(o) = l.as_object_mut() else { return false };
         o.retain(|k, x| {
             let fit = |ok: &[&str]| x.as_str().is_some_and(|x| ok.contains(&x));
-            (["type", "from", "secs", "colors"].contains(&k.as_str()) || keys.contains(&k.as_str()))
+            (EVERY.contains(&k.as_str()) || keys.contains(&k.as_str()))
                 && (k != "at" || fit(&PLACES))
                 && (k != "shape" || fit(&SHAPES))
         });
@@ -80,6 +85,50 @@ pub fn mend(layers: &Value) -> Result<Value, String> {
     } else {
         Ok(Value::Array(v))
     }
+}
+/// 特效组自己画的那张小图，一行一串字符
+fn rows(l: &Value) -> Vec<Vec<char>> {
+    let v: Vec<Vec<char>> = match &l["px"] {
+        Value::String(s) => s.lines().map(|r| r.chars().collect()).collect(),
+        v => v.as_array().into_iter().flatten().filter_map(|r| Some(r.as_str()?.chars().collect())).collect(),
+    };
+    let on = |r: &Vec<char>| r.iter().any(|c| !".  　".contains(*c));
+    if v.len() > 48 || v.iter().any(|r| r.len() > 48) || !v.iter().any(on) { vec![] } else { v }
+}
+/// 这一层画得出来：自己画了，或者点名用道具组画好的
+pub fn drawn(l: &Value, has: &dyn Fn(&str) -> bool) -> bool {
+    l["type"] != "图" || !rows(l).is_empty() || l["of"].as_str().is_some_and(has)
+}
+/// 自己画的小图上好颜色：数字是第几个颜色，k 是深色；四周的描边引擎来加
+fn tinted(l: &Value) -> Option<(usize, usize, Vec<u8>)> {
+    let (rows, cols) = (rows(l), colours(l));
+    let (w, h) = (rows.iter().map(Vec::len).max()? + 2, rows.len() + 2);
+    let at = |x: usize, y: usize| {
+        let c = *rows.get(y.wrapping_sub(1))?.get(x.wrapping_sub(1))?;
+        match c.to_digit(10) {
+            Some(n) => cols.get((n.max(1) as usize - 1).min(cols.len().max(1) - 1)).copied(),
+            None => (!".  　".contains(c)).then_some(INK),
+        }
+    };
+    let mut px = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let by = || {
+                [(1, 0), (0, 1), (2, 1), (1, 2)]
+                    .iter()
+                    .any(|(dx, dy)| x + dx > 0 && y + dy > 0 && at(x + dx - 1, y + dy - 1).is_some())
+            };
+            if let Some(c) = at(x, y).or_else(|| by().then_some(INK)) {
+                px[(y * w + x) * 4..][..4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+    }
+    Some((w, h, px))
+}
+/// 来几个、隔几秒一个、散开多远
+fn salvo(l: &Value) -> (u32, f32, f32) {
+    let n = num(l, "many", 1.0).clamp(1.0, 16.0) as u32;
+    (n, num(l, "gap", 0.12).clamp(0.0, 2.0), num(l, "wide", 24.0).clamp(0.0, 160.0))
 }
 fn colours(l: &Value) -> Vec<C> {
     let split = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
@@ -120,6 +169,7 @@ fn pick(c: &[C], u: f32) -> C {
 }
 
 /// 画特效要知道的：从谁身上、冲着谁，谁长什么样
+#[derive(Clone, Copy)]
 pub struct Scene<'a> {
     /// 脚底正中
     pub from: (f32, f32),
@@ -144,6 +194,14 @@ impl Scene<'_> {
             "脚下" => self.from,
             "头顶" => (self.from.0, self.from.1 - self.tall - 3.0),
             "目标" => it,
+            // 从画面顶上斜着砸到目标脚下，越掉越快
+            "天降" => {
+                let u = u.powf(1.4);
+                let side = if self.to.0 < self.from.0 { 1.0 } else { -1.0 };
+                let (x, y) = (self.to.0 + side * 0.45 * (self.to.1 + 14.0), -14.0);
+                (x + (self.to.0 - x) * u, y + (self.to.1 - 4.0 - y) * u)
+            }
+            "地冒" => self.to,
             "路上" => (me.0 + (it.0 - me.0) * u, me.1 + (it.1 - me.1) * u - (u * (1.0 - u)) * 4.0 * arc),
             _ => me,
         }
@@ -203,12 +261,26 @@ fn mote(c: &mut Canvas, shape: &str, x: f32, y: f32, s: f32, dir: (f32, f32), co
 /// 第 t 秒什么样。around 有值就是一直循环的，写的是一圈几秒
 pub fn draw(layers: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Canvas) {
     for (li, l) in layers.as_array().into_iter().flatten().enumerate() {
-        let li = li as u32;
+        let (many, gap, wide) = salvo(l);
+        for i in 0..many {
+            // 第几个落在哪儿，各层都一样：第三枚导弹飞到哪儿，第三声炸就在哪儿
+            let mut sc = *sc;
+            if i > 0 {
+                let (dx, dy) = ((rnd(i, 41) * 2.0 - 1.0) * wide, (rnd(i, 42) * 2.0 - 1.0) * wide * 0.5);
+                sc.to = (sc.to.0 + dx, sc.to.1 + dy);
+                sc.from = (sc.from.0 + dx * 0.15, sc.from.1 + dy * 0.3);
+            }
+            layer(li as u32 + i * 101, l, t - i as f32 * gap, around, &sc, c);
+        }
+    }
+}
+fn layer(li: u32, l: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Canvas) {
+    {
         let kind = l["type"].as_str().unwrap_or("");
         let start = num(l, "from", 0.0);
         let span = num(l, "secs", around.unwrap_or(0.6)).max(0.05);
         let cols = colours(l);
-        let at = l["at"].as_str().unwrap_or("身上");
+        let at = l["at"].as_str().unwrap_or(if rows(l).is_empty() { "身上" } else { "路上" });
         let arc = num(l, "arc", 0.0);
         // 粒子放出去以后还要飞一阵，单算
         if kind == "粒子" {
@@ -278,14 +350,14 @@ pub fn draw(layers: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Can
                 let s = size.0 + (size.1 - size.0) * u;
                 mote(c, shape, x, y, s, (vx, vy + gravity * age), pick(&cols, u), 1.0 - u * u * 0.8);
             }
-            continue;
+            return;
         }
         let mut a = t - start;
         if around.is_some() && a >= 0.0 {
             a %= span;
         }
         if a < 0.0 || a > span {
-            continue;
+            return;
         }
         let u = a / span;
         // 一呼一吸
@@ -293,11 +365,22 @@ pub fn draw(layers: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Can
         let breath = if beat > 0.0 { 0.7 + 0.3 * (t * TAU * beat).sin() } else { 1.0 };
         // 不循环的，头尾淡一淡
         let fade = if around.is_some() { 1.0 } else { (u * 8.0).min((1.0 - u) * 4.0).clamp(0.0, 1.0) };
+        // 天上掉东西，地上先有影子，越近越大
+        if at == "天降" && ["飞弹", "图"].contains(&kind) {
+            let r = 3.0 + 9.0 * u;
+            for dy in -5..=5 {
+                for dx in -12..=12 {
+                    if (dx as f32 / r).powi(2) + (dy as f32 / r / 0.4).powi(2) <= 1.0 {
+                        c.blend(sc.to.0.round() as i32 + dx, sc.to.1.round() as i32 - 1 + dy, INK, 0.15 + 0.3 * u);
+                    }
+                }
+            }
+        }
         match kind {
             "飞弹" => {
                 let r = pair(l, "size", (4.0, 4.0));
                 let r = (r.0 + (r.1 - r.0) * u) * (0.9 + 0.15 * (t * 40.0).sin());
-                let (x, y) = sc.spot("路上", u, arc);
+                let (x, y) = sc.spot(if at == "身上" { "路上" } else { at }, u, arc);
                 for (i, col) in cols.iter().enumerate().rev() {
                     // 头一个颜色是芯子，往外一圈圈
                     disc(
@@ -311,27 +394,47 @@ pub fn draw(layers: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Can
                 }
             }
             "图" => {
-                let Some((w, h, px)) = l["of"].as_str().and_then(|n| (sc.art)(n)) else { continue };
-                let (x, y) = sc.spot(at, u, arc);
-                let next = sc.spot(at, u + 0.02, arc);
-                let aim = if l["aim"] == true { (next.1 - y).atan2(next.0 - x) } else { 0.0 };
-                let (sn, cs) = (aim + num(l, "spin", 0.0).to_radians() * a).sin_cos();
-                let n = (w.max(h) as f32 * 0.75) as i32;
+                let own = tinted(l);
+                let Some((w, h, px)) = own.or_else(|| l["of"].as_str().and_then(|n| (sc.art)(n))) else { return };
+                let big = pair(l, "size", (1.0, 1.0));
+                let big = (big.0 + (big.1 - big.0) * u).clamp(0.2, 4.0);
+                let (mut x, mut y) = sc.spot(at, u, arc);
+                let (vx, vy) = {
+                    let (p, q) = (sc.spot(at, (u - 0.01).max(0.0), arc), sc.spot(at, u + 0.02, arc));
+                    (q.0 - p.0, q.1 - p.1)
+                };
+                // 自己画的都画成头朝右，飞的时候头冲着前头；写了打转的就不管朝哪儿
+                let spin = num(l, "spin", 0.0);
+                let flies = ["路上", "天降"].contains(&at);
+                let aim = flies && l["aim"].as_bool().unwrap_or(!rows(l).is_empty() && spin == 0.0);
+                // 往左的翻过来画，不然肚皮朝天
+                let left = if flies { vx < -0.01 } else { sc.to.0 < sc.from.0 };
+                let tilt = match (aim, left) {
+                    (true, true) => (-vy).atan2(-vx),
+                    (true, false) => vy.atan2(vx),
+                    _ => 0.0,
+                };
+                let turn = spin.to_radians() * a * if left { -1.0 } else { 1.0 };
+                let (sn, cs) = (tilt + turn).sin_cos();
+                let mut ground = i32::MAX;
+                if at == "地冒" {
+                    // 从土里往上长，地面以下的看不见；末了缩回去
+                    let up = (u * 5.0).min((1.0 - u) * 6.0).clamp(0.0, 1.0);
+                    y += h as f32 * big * (0.5 - up);
+                    ground = sc.to.1.round() as i32;
+                    x = x.round();
+                }
+                let n = (((w * w + h * h) as f32).sqrt() * 0.5 * big).ceil() as i32 + 1;
                 for dy in -n..=n {
                     for dx in -n..=n {
-                        let (fx, fy) = (
-                            dx as f32 * cs + dy as f32 * sn + w as f32 / 2.0,
-                            -dx as f32 * sn + dy as f32 * cs + h as f32 / 2.0,
-                        );
-                        if fx >= 0.0 && fy >= 0.0 && (fx as usize) < w && (fy as usize) < h {
+                        let (fx, fy) =
+                            ((dx as f32 * cs + dy as f32 * sn) / big, (-dx as f32 * sn + dy as f32 * cs) / big);
+                        let (fx, fy) = (if left { -fx } else { fx } + w as f32 / 2.0, fy + h as f32 / 2.0);
+                        let (qx, qy) = (x.round() as i32 + dx, y.round() as i32 + dy);
+                        if fx >= 0.0 && fy >= 0.0 && (fx as usize) < w && (fy as usize) < h && qy <= ground {
                             let i = (fy as usize * w + fx as usize) * 4;
                             if px[i + 3] > 0 {
-                                c.blend(
-                                    x.round() as i32 + dx,
-                                    y.round() as i32 + dy,
-                                    [px[i], px[i + 1], px[i + 2]],
-                                    1.0,
-                                );
+                                c.blend(qx, qy, [px[i], px[i + 1], px[i + 2]], 1.0);
                             }
                         }
                     }
@@ -355,7 +458,7 @@ pub fn draw(layers: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Can
                 }
             }
             "描边" | "染色" => {
-                let Some((bx, by, w, px, flip)) = sc.body else { continue };
+                let Some((bx, by, w, px, flip)) = sc.body else { return };
                 let (w, h) = (w as i32, (px.len() / 4 / w) as i32);
                 let on = |x: i32, y: i32| {
                     x >= 0
@@ -466,6 +569,7 @@ pub fn length(layers: &Value) -> f32 {
             num(l, "from", 0.0)
                 + num(l, "secs", 0.6)
                 + if l["type"] == "粒子" { num(l, "life", 0.6) * 1.3 } else { 0.0 }
+                + (salvo(l).0 - 1) as f32 * salvo(l).1
         })
         .fold(0.2, f32::max)
 }
@@ -474,8 +578,9 @@ pub fn lands(layers: &Value) -> f32 {
     let of = |k: &'static str| layers.as_array().into_iter().flatten().filter(move |l| l["type"] == k);
     let from = |l: &Value| num(l, "from", 0.0);
     let first = |k| of(k).map(from).reduce(f32::min);
+    let flies = |l: &&Value| l["type"] == "飞弹" || ["路上", "天降"].contains(&l["at"].as_str().unwrap_or(""));
     first("震")
-        .or(of("飞弹").map(|l| from(l) + num(l, "secs", 0.6)).reduce(f32::max))
+        .or(of("飞弹").chain(of("图")).filter(flies).map(|l| from(l) + num(l, "secs", 0.6)).reduce(f32::max))
         .or(first("闪"))
         .or(first("音效"))
         .unwrap_or(length(layers) * 0.35)
@@ -488,7 +593,10 @@ pub fn beats(layers: &Value, was: f32, now: f32) -> Vec<&Value> {
         .into_iter()
         .flatten()
         .filter(|l| ["震", "闪", "音效"].contains(&l["type"].as_str().unwrap_or("")))
-        .filter(|l| (was..now).contains(&num(l, "from", 0.0)))
+        .flat_map(|l| {
+            let (n, gap, _) = salvo(l);
+            (0..n).filter(move |i| (was..now).contains(&(num(l, "from", 0.0) + *i as f32 * gap))).map(move |_| l)
+        })
         .collect()
 }
 /// 给特效组自己看的：八个时刻排成一张
@@ -526,4 +634,56 @@ pub fn sheet(
         out.blit(&crate::art::Sprite { w, h, px: c.px }, i % 4 * (w + 1), i / 4 * (h + 1), false);
     }
     (out.w as usize, out.h as usize, out.px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 某一刻画出来的，中心在哪儿
+    fn middle(layers: &Value, t: f32) -> Option<(f32, f32)> {
+        let mut c = Canvas::new(200, 120);
+        let sc = Scene {
+            from: (40.0, 100.0),
+            to: (150.0, 100.0),
+            tall: 24.0,
+            to_tall: 24.0,
+            body: None,
+            art: &|_| None,
+            left: false,
+            up: 0,
+            view: [200.0, 120.0, 0.0, 0.0],
+        };
+        draw(layers, t, None, &sc, &mut c);
+        // 影子是半透的，不算
+        let on: Vec<usize> = (0..200 * 120).filter(|i| c.px[i * 4 + 3] == 255).collect();
+        let n = on.len() as f32;
+        (n > 0.0).then(|| {
+            (on.iter().map(|i| (i % 200) as f32).sum::<f32>() / n, on.iter().map(|i| (i / 200) as f32).sum::<f32>() / n)
+        })
+    }
+    #[test]
+    fn things_fly_where_they_should() {
+        let one = |at: &str| {
+            mend(&json!([{"type": "图", "at": at, "secs": 1.0, "colors": "火", "px": ["123", "1234", "123"]}])).unwrap()
+        };
+        let (a, b) = (middle(&one("天降"), 0.4).unwrap(), middle(&one("天降"), 0.98).unwrap());
+        assert!(a.1 < 40.0 && b.1 > 88.0 && (b.0 - 150.0).abs() < 6.0, "天降：{a:?} {b:?}");
+        let (a, b) = (middle(&one("路上"), 0.05).unwrap(), middle(&one("路上"), 0.98).unwrap());
+        assert!(a.0 < 60.0 && b.0 > 140.0 && (a.1 - b.1).abs() < 3.0, "路上：{a:?} {b:?}");
+        let up = middle(&one("地冒"), 0.5).unwrap();
+        assert!((up.0 - 150.0).abs() < 3.0 && up.1 <= 100.0, "地冒：{up:?}");
+    }
+    #[test]
+    fn a_volley_hits_one_by_one() {
+        let l = json!([{"type": "震", "from": 0.5, "many": 3, "gap": 0.2}]);
+        assert_eq!((0..20).map(|i| beats(&l, i as f32 * 0.1, (i + 1) as f32 * 0.1).len()).sum::<usize>(), 3);
+        assert!((lands(&l) - 0.5).abs() < 0.01);
+    }
+    #[test]
+    fn undrawn_things_are_caught() {
+        assert!(!drawn(&json!({"type": "图", "at": "天降"}), &|_| false));
+        assert!(drawn(&json!({"type": "图", "of": "斧子"}), &|n| n == "斧子"));
+    }
 }

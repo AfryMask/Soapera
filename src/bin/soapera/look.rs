@@ -1,6 +1,6 @@
 //! 照账本算出每样东西该画在哪：地图和人交给显卡平滑地移，幕布和舞台画在自己的画布上，再加上要写的字摆在哪。
 use soapera::{
-    art::{Canvas, FLOOR, Kit, TALL, curtain, floor},
+    art::{CREW, Canvas, DWARF, FLOOR, Kit, TALL, curtain, floor},
     magic,
     sound::{Clip, DIRECTOR, Sound},
     world::{Fx, World},
@@ -247,6 +247,9 @@ pub struct Show {
     pend: HashMap<String, f32>,
     /// 导演正在想
     boss: bool,
+    /// 剧组谁手上有活，和写到什么时候才停笔
+    pub crew: [bool; 4],
+    pens: [f32; 4],
     quiet: bool,
     /// 晚到的音效：取货的号，过了什么时候就不要了
     late: Vec<(String, f32)>,
@@ -268,7 +271,7 @@ pub struct Show {
 }
 
 /// 剧组进展。同一种活并成一行，说做到第几个、还差谁
-fn progress(jobs: &[(String, bool)], dots: &str) -> String {
+fn progress(jobs: &[(String, bool)]) -> String {
     let mut all: Vec<(&str, Vec<(&str, bool)>)> = vec![];
     for (j, d) in jobs {
         let (kind, who) = j.split_once('：').unwrap_or((j, ""));
@@ -293,9 +296,6 @@ fn progress(jobs: &[(String, bool)], dots: &str) -> String {
         }
         if !who.is_empty() {
             s += &format!("：{who}{}", if left.len() > 3 { "…" } else { "" });
-        }
-        if !left.is_empty() {
-            s += dots;
         }
         s
     };
@@ -404,17 +404,19 @@ impl Show {
         if self.open < 1.0 {
             curtain(c, vw, self.open, if moving { 1.0 } else { 0.0 }, t, self.stage);
         }
-        self.dir = (22, c.h - self.stage + ((self.stage - 4) as f32 * 0.86) as i32);
+        // 脚底下要留出写名字的地方
+        let feet = c.h - self.stage + ((self.stage - 4) as f32 * 0.86) as i32;
+        self.dir = (22, feet.min(c.h - self.tag()));
         floor(c, vw, self.dir.0, self.stage);
         if self.front && !w.jobs.is_empty() {
             self.lineup(w, c, vw, dt);
         }
         self.kit.director(c, self.dir.0, self.dir.1, t, busy.0, false);
+        self.dwarfs(c);
         self.speech(w, !busy.0 && busy.1.is_none());
         (self.jobs, self.credit) = Default::default();
         if self.front && !w.jobs.is_empty() {
-            let dots = ["", "·", "··", "···"][(t * 2.0) as usize % 4];
-            self.jobs = progress(&w.jobs, dots);
+            self.jobs = progress(&w.jobs);
             // 声音是拿什么做的，只在搭台的时候写。声音是一条一条做的，歇了几秒才算做完，免得来回跳
             let mut by = |any: bool, mark: &'static str, what: &str, who: &str| {
                 let on = self.sound.as_ref().filter(|_| any)?.making(mark)?;
@@ -1340,7 +1342,7 @@ impl Show {
                     s.text.clone(),
                 ));
             } else if think {
-                talks.push((-1.0, i, n.clone(), ["·", "· ·", "· · ·"][(t * 2.5) as usize % 3].into()));
+                talks.push((-1.0, i, n.clone(), "· · ·".into()));
             }
         }
         talks.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1554,6 +1556,45 @@ impl Show {
         self.glow = Some((c, ox, oy));
     }
 
+    /// 脚底下的名字占多高
+    fn tag(&self) -> i32 {
+        ((FONT + 6.0) / self.k.max(1.0)).ceil() as i32 + 1
+    }
+    /// 小矮人站几格远一个：脚下的名字不能挨着
+    fn apart(&self) -> i32 {
+        ((FONT * 2.0 + 14.0) / self.k.max(1.0)).ceil().max(13.0) as i32
+    }
+    /// 第几个小矮人站在哪儿
+    fn post(&self, i: usize) -> i32 {
+        DWARF.max(self.dir.0 + self.apart()) + self.apart() * i as i32
+    }
+    /// 小矮人一直站到哪儿，输入框从这儿往右摆
+    pub fn crowd(&self) -> i32 {
+        self.post(CREW.len() - 1) + self.apart() / 2 + 3
+    }
+    /// 导演旁边的剧组：谁有活谁趴着写。名字一直写在脚下，导演的也是
+    fn dwarfs(&mut self, c: &mut Canvas) {
+        let (y, low) = (self.dir.1, (self.dir.1 + self.tag()) as f32);
+        let mut names = vec![(self.dir.0, "导演", [240, 200, 110])];
+        for (i, (name, dye)) in CREW.iter().enumerate() {
+            if self.crew[i] {
+                // 手上的活一件接一件，中间空一小会儿不算停
+                self.pens[i] = self.t + 1.5;
+            }
+            let x = self.post(i);
+            self.kit.dwarf(c, i, x, y, self.t, self.t < self.pens[i]);
+            names.push((x, name, dye[0]));
+        }
+        self.labels.extend(names.into_iter().map(|(x, name, color)| Label {
+            x: x as f32,
+            y: low,
+            text: name.into(),
+            side: Side::Up,
+            kind: Kind::Name,
+            color: Some(color),
+            name: String::new(),
+        }));
+    }
     /// 导演头上的话
     fn speech(&mut self, w: &World, idle: bool) {
         let (x, y) = self.dir;

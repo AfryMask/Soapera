@@ -102,13 +102,18 @@ const PAL: &[(char, C)] = &[
     ('v', [206, 190, 160]),
 ];
 fn sprite(rows: &[&str]) -> Sprite {
+    dyed(rows, &[[0; 3]; 3])
+}
+/// 1、2、3 是另给的三种颜色
+fn dyed(rows: &[&str], dye: &[C; 3]) -> Sprite {
     let w = rows[0].len();
     let mut px = vec![];
     for r in rows {
         assert_eq!(r.len(), w, "{r}");
         for c in r.chars() {
-            match PAL.iter().find(|p| p.0 == c) {
-                Some((_, c)) => px.extend([c[0], c[1], c[2], 255]),
+            let own = c.to_digit(10).map(|n| dye[n as usize - 1]);
+            match own.or(PAL.iter().find(|p| p.0 == c).map(|p| p.1)) {
+                Some(c) => px.extend([c[0], c[1], c[2], 255]),
                 None => px.extend([0; 4]),
             }
         }
@@ -142,6 +147,30 @@ const LEGS: [[&str; 5]; 3] = [
     ["..kkCcccCCCCk...", "...kppppPPPk....", "...kppkkPPPk....", "...kppk.kPPk....", "..kbbbk.kbbbk..."],
     ["..kkCcccCCCCk...", "...kppppPPPk....", "..kppkkkPPPk....", "..kppk..kPPk....", ".kbbk...kbbbk..."],
     ["..kkCcccCCCCk...", "...kppppPPPk....", "...kppkkkPPPk...", "...kppk..kPPk...", "..kbbbk...kbbk.."],
+];
+/// 剧组的小矮人，站在导演旁边：叫什么，帽子的亮、中、暗
+pub const CREW: [(&str, [C; 3]); 4] = [
+    ("编剧", [[150, 206, 120], [84, 148, 84], [48, 96, 66]]),
+    ("道具", [[250, 186, 104], [216, 124, 52], [150, 72, 38]]),
+    ("配音", [[140, 196, 244], [72, 128, 200], [44, 78, 142]]),
+    ("特效", [[206, 154, 244], [142, 84, 192], [88, 48, 134]]),
+];
+/// 头一个站几格远：导演捧着书也碰不着
+pub const DWARF: i32 = 43;
+const GNOME: [&str; 13] = [
+    "....kk....",
+    "...k1kk...",
+    "...k12k...",
+    "..k1223k..",
+    ".k112233k.",
+    ".k233333k.",
+    ".ksgssgdk.",
+    ".kWsddsvk.",
+    "..kWWWvk..",
+    ".k1kWvk3k.",
+    ".k22kk23k.",
+    ".ks2223dk.",
+    "..kbkkbk..",
 ];
 /// 脚下的影子、东西上的闪光、气泡的小尖、火花
 pub fn bits() -> Vec<(&'static str, Sprite)> {
@@ -177,12 +206,14 @@ pub fn bits() -> Vec<(&'static str, Sprite)> {
 pub struct Kit {
     idle: Sprite,
     walk: [Sprite; 2],
+    crew: [Sprite; 4],
 }
 impl Default for Kit {
     fn default() -> Self {
         let make =
             |b: &[&str], l: usize| sprite(&HEAD.iter().chain(b).chain(LEGS[l].iter()).copied().collect::<Vec<_>>());
-        Kit { idle: make(&BODY, 0), walk: [make(&BODY, 1), make(&BODY, 2)] }
+        let crew = CREW.map(|(_, dye)| dyed(&GNOME, &dye));
+        Kit { idle: make(&BODY, 0), walk: [make(&BODY, 1), make(&BODY, 2)], crew }
     }
 }
 impl Kit {
@@ -248,6 +279,76 @@ impl Kit {
         for side in [-1, 1] {
             c.rect(cx + side * 11 - 1, y0 + 5, 3, 4, ink);
             c.rect(cx + side * 11 - (side < 0) as i32, y0 + 6, 2, 2, skin);
+        }
+    }
+    /// 剧组的第 i 个小矮人。有活就趴在小桌上埋头写，没活就站着
+    pub fn dwarf(&self, c: &mut Canvas, i: usize, x: i32, y: i32, t: f32, busy: bool) {
+        const INK: C = [30, 18, 26];
+        let s = &self.crew[i];
+        // 各有各的节奏，别齐刷刷的
+        let t = t + i as f32 * 0.77;
+        // 每人帽子上一样东西：羽毛、颜料、耳机、星星
+        let badge = |c: &mut Canvas, x: i32, y: i32| match i {
+            0 => [(2, -12), (3, -13), (3, -12), (4, -14)].iter().for_each(|d| c.dot(x + d.0, y + d.1, [250, 244, 228])),
+            1 => [(-2, -9, [226, 64, 56]), (0, -10, [250, 236, 120]), (1, -9, [90, 190, 210])]
+                .iter()
+                .for_each(|d| c.dot(x + d.0, y + d.1, d.2)),
+            2 => {
+                for side in [-5, 3] {
+                    c.rect(x + side, y - 8, 2, 3, INK);
+                    c.dot(x + side + (side < 0) as i32, y - 7, [236, 188, 92]);
+                }
+            }
+            _ => [(0, -10), (-1, -9), (0, -9), (1, -9), (0, -8)]
+                .iter()
+                .for_each(|d| c.dot(x + d.0 - 1, y + d.1, [255, 230, 120])),
+        };
+        c.shadow(x, y - 1, 5);
+        if !busy {
+            // 隔一阵踮一下脚、眨一下眼
+            let up = (t % 3.1 > 2.9) as i32;
+            c.stand(s, x, y - up, false);
+            badge(c, x, y - up);
+            if t % 4.3 > 4.15 {
+                c.dot(x - 2, y - 7 - up, [206, 146, 108]);
+                c.dot(x + 1, y - 7 - up, [206, 146, 108]);
+            }
+            return;
+        }
+        // 写一行 0.7 秒，写满两行换一张纸；换行的时候脑袋抬一抬
+        let line = t / 0.7;
+        let (row, along) = (line as i32 % 2, line.fract());
+        let head = Sprite { w: s.w, h: 9, px: s.px[..9 * s.w as usize * 4].to_vec() };
+        let top = y - 3 - (along < 0.2) as i32;
+        // 两只胳膊撑在桌上
+        let [_, cloth, dark] = CREW[i].1;
+        c.rect(x - 6, y - 6, 12, 3, INK);
+        c.rect(x - 5, y - 6, 2, 2, cloth);
+        c.rect(x + 3, y - 6, 2, 2, dark);
+        c.stand(&head, x, top, false);
+        // 低着头，只看得见眼皮
+        for e in [-2, 1] {
+            c.dot(x + e, top - 3, [176, 118, 90]);
+        }
+        badge(c, x, top + 4);
+        // 小桌，上头铺着纸
+        c.rect(x - 6, y - 4, 12, 4, INK);
+        c.rect(x - 5, y - 2, 10, 1, [142, 92, 58]);
+        c.rect(x - 5, y - 1, 1, 1, [112, 66, 42]);
+        c.rect(x + 4, y - 1, 1, 1, [112, 66, 42]);
+        c.rect(x - 4, y - 4, 8, 2, [246, 236, 214]);
+        let at = (along * 6.0) as i32;
+        for r in 0..=row {
+            for d in (0..if r == row { at + 1 } else { 6 }).filter(|d| (d + r) % 3 != 2) {
+                c.dot(x - 3 + d, y - 4 + r, [150, 130, 120]);
+            }
+        }
+        // 手和羽毛笔，一抖一抖地往右写
+        let (px, py) = (x - 3 + at, y - 4 + row - (line * 8.0) as i32 % 2);
+        c.dot(px, py, INK);
+        c.rect(px + 1, py - 1, 2, 2, [240, 196, 152]);
+        for (d, v) in [(1, 255), (2, 240), (3, 214)] {
+            c.dot(px + d, py - 1 - d, [v, v, v]);
         }
     }
     /// 还没有演员的时候，拿他站个位置

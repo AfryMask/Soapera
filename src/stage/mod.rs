@@ -279,7 +279,7 @@ impl Core {
         }
     }
     /// 接一份活
-    fn begin(&self, who: &str, what: &str, show: bool) -> Halt {
+    pub fn begin(&self, who: &str, what: &str, show: bool) -> Halt {
         let halt = Halt::default();
         self.runs.lock().push(Run {
             who: who.into(),
@@ -503,6 +503,15 @@ impl Core {
     pub fn thinking(&self) -> (bool, Option<String>) {
         let q = self.q.lock();
         (q.on_stage, q.acting.clone())
+    }
+    /// 剧组谁手上有活：编剧、道具组、配音组、特效组
+    pub fn crew(&self) -> [bool; 4] {
+        let on = {
+            let runs = self.runs.lock();
+            ["编剧", "道具组", "配音组", "特效组"].map(|n| runs.iter().any(|r| r.who == n))
+        };
+        let sings = ["声", "曲", "响"].iter().any(|m| self.sound.making(m) == Some(true));
+        [on[0], on[1], on[2] || sings, on[3]]
     }
     pub fn ask(&self, who: &str, text: &str) {
         match who {

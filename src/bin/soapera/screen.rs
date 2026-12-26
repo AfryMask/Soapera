@@ -19,6 +19,7 @@ pub(super) fn picture(
     (g.show.k, g.show.sf) = (k, win.scale_factor());
     let mut c = Canvas::new(cw, ch);
     let busy = g.core.thinking();
+    g.show.crew = g.core.crew();
     {
         let mut book = g.core.w.lock();
         g.show.frame(&mut book, &mut c, time.delta_secs().min(0.1), busy);
@@ -310,8 +311,10 @@ pub(super) fn words(
             }
             Part::Bar => {
                 see(&mut v, g.mode != Mode::Off);
-                let w = (vw - 88.0 * k).min(760.0);
-                let l = px((vw - w) / 2.0);
+                // 左边让出导演和小矮人，右边让出录制按钮
+                let from = s.crowd() as f32 * k;
+                let w = (vw - from - 92.0).min(760.0);
+                let l = px(((vw - w) / 2.0).max(from));
                 if n.left != l || n.width != px(w) {
                     (n.left, n.width) = (l, px(w));
                 }
@@ -354,8 +357,8 @@ pub(super) fn words(
                             &gray
                         } else {
                             match g.mode {
-                                Mode::Say => "说点什么，回车说出口；空着回车就是不说了",
-                                Mode::Do => "想做什么，写下来，回车就动手",
+                                Mode::Say => "说点什么，回车说出口",
+                                Mode::Do => "想做什么，回车就动手",
                                 Mode::Talk => "戏外的话，戏里的人听不见",
                                 _ => "想看什么、想演谁，随便说",
                             }
