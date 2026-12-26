@@ -82,8 +82,10 @@ enum Part {
     Right,
     Bar,
     BarName,
-    /// 说话框里另外两样字：“行动”，和怎么切换
+    /// 输入框顶上的两个标签：“说话”“行动”
+    BarSay,
     BarDo,
+    /// 只在戏里说话、行动时才有的：两个标签，和怎么切换
     BarSwap,
     Ghost,
     Jobs,
@@ -392,13 +394,20 @@ fn setup(
                 Part::BarName,
                 Node { flex_shrink: 0.0, ..default() },
             ));
-            p.spawn((
-                Text::new("行动"),
-                font(FONT),
-                TextColor(rgb(DIM)),
-                Part::BarDo,
-                Node { flex_shrink: 0.0, ..default() },
-            ));
+            // 两个标签贴在框的上沿，正用着的那个是金底
+            p.spawn((Node { left: px(-3), bottom: percent(100), column_gap: px(4), ..abs() }, Part::BarSwap))
+                .with_children(|p| {
+                    for (name, part) in [("说话", Part::BarSay), ("行动", Part::BarDo)] {
+                        p.spawn((
+                            Text::new(name),
+                            font(FONT),
+                            TextColor(rgb(DIM)),
+                            BackgroundColor(rgb(PANEL)),
+                            part,
+                            Node { padding: UiRect::axes(px(12), px(2)), ..default() },
+                        ));
+                    }
+                });
             p.spawn(Node { flex_grow: 1.0, ..default() }).with_children(|p| {
                 p.spawn((
                     Text::new(""),
@@ -484,10 +493,14 @@ fn blank(w: u32, h: u32) -> Image {
 }
 
 impl Game {
+    /// 戏正演着，玩家打开了输入框：全场停下来等他打完
+    fn still(&self) -> bool {
+        self.show.open >= 0.95 && matches!(self.mode, Mode::Say | Mode::Do | Mode::Talk)
+    }
     fn mode(&mut self, m: Mode) {
         if self.mode != m {
-            self.core.hold(m == Mode::Talk, matches!(m, Mode::Say | Mode::Do));
             (self.mode, self.wait) = (m, 2);
+            self.core.hold(self.still(), matches!(m, Mode::Say | Mode::Do));
             if matches!(m, Mode::Say | Mode::Do) {
                 self.last = m;
             }

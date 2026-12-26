@@ -20,6 +20,7 @@ pub(super) fn picture(
     let mut c = Canvas::new(cw, ch);
     let busy = g.core.thinking();
     g.show.crew = g.core.crew();
+    g.show.still = g.still();
     {
         let mut book = g.core.w.lock();
         g.show.frame(&mut book, &mut c, time.delta_secs().min(0.1), busy);
@@ -181,7 +182,15 @@ pub(super) fn words(
         (Without<Part>, Without<Slot>, Without<Pict>, Without<Ground>, Without<Screen>, Without<Glow>),
     >,
     mut parts: Query<
-        (&Part, &mut Node, &mut Visibility, Option<&Children>, Option<&mut Text>, Option<&mut TextColor>),
+        (
+            &Part,
+            &mut Node,
+            &mut Visibility,
+            Option<&Children>,
+            Option<&mut Text>,
+            Option<&mut TextColor>,
+            Option<&mut BackgroundColor>,
+        ),
         (Without<Slot>, Without<Pict>, Without<Ground>, Without<Screen>, Without<Glow>),
     >,
     mut plain: Query<&mut Text, (Without<Part>, Without<SlotText>)>,
@@ -260,12 +269,13 @@ pub(super) fn words(
     };
     let gray = format!("{hint}（按 → 填进去）");
     let ours = matches!(g.mode, Mode::Say | Mode::Do);
-    for (p, mut n, mut v, kids, t, c) in &mut parts {
-        // 说话、行动两个名字并排摆着，正用着的那个是亮的
-        if let (Part::BarName | Part::BarDo, Some(mut c)) = (p, c) {
-            let want = rgb(if ours && (*p == Part::BarDo) != (g.mode == Mode::Do) { DIM } else { GOLD });
-            if c.0 != want {
-                c.0 = want;
+    for (p, mut n, mut v, kids, t, c, bg) in &mut parts {
+        // 说话、行动两个标签并排摆着，正用着的那个是金底黑字
+        if let (Part::BarSay | Part::BarDo, Some(mut c), Some(mut b)) = (p, c, bg) {
+            let on = (*p == Part::BarDo) == (g.mode == Mode::Do);
+            let (ink, back) = if on { (rgb(INK), rgb(GOLD)) } else { (rgb(DIM), rgb(PANEL)) };
+            if c.0 != ink || b.0 != back {
+                (c.0, b.0) = (ink, back);
             }
         }
         match p {
@@ -329,18 +339,21 @@ pub(super) fn words(
                 }
             }
             Part::BarName => {
+                let d = if ours { Display::None } else { Display::Flex };
+                if n.display != d {
+                    n.display = d;
+                }
                 if let Some(mut t) = t {
                     put(
                         &mut t,
                         match g.mode {
-                            Mode::Say | Mode::Do => "说话",
                             Mode::Talk => "跟导演说",
                             _ => "▶",
                         },
                     );
                 }
             }
-            Part::BarDo | Part::BarSwap => {
+            Part::BarSwap => {
                 let d = if ours { Display::Flex } else { Display::None };
                 if n.display != d {
                     n.display = d;

@@ -106,6 +106,8 @@ struct Walker {
     feet: &'static [i32],
     /// 正被打飞：从哪儿飞起、飞了几成、要飞多远
     fling: Option<[f32; 4]>,
+    /// 最近一回挪步是什么时候
+    ran: f32,
 }
 impl Walker {
     fn turn(&mut self, f: [i32; 2]) {
@@ -268,6 +270,12 @@ pub struct Show {
     floats: Vec<(String, String, [u8; 3], f32)>,
     sparks: Vec<(f32, f32, f32, f32, f32, [u8; 3])>,
     me: String,
+    /// 玩家骑着的、开着的
+    steed: Option<String>,
+    /// 玩家正打着字：戏里的一切停在原地，导演和小矮人照常动
+    pub still: bool,
+    /// 真走的钟。t 是戏里的，停戏的时候不走
+    now: f32,
 }
 
 /// 剧组进展。同一种活并成一行，说做到第几个、还差谁
@@ -312,7 +320,7 @@ impl Show {
     }
     /// 玩家的小人走到格子上了，可以迈下一步
     pub fn arrived(&self) -> bool {
-        self.men.get(&self.me).is_none_or(|m| {
+        [Some(&self.me), self.steed.as_ref()].into_iter().flatten().filter_map(|n| self.men.get(n)).all(|m| {
             m.path.is_empty()
                 || (m.path.len() == 1 && (m.path[0][0] as f32 - m.x).abs() + (m.path[0][1] as f32 - m.y).abs() < 0.12)
         })
@@ -325,7 +333,12 @@ impl Show {
     pub fn taken(&self, q: [i32; 2]) -> bool {
         let (place, feet) = self.men.get(&self.me).map_or(("", &[0][..]), |m| (m.place.as_str(), m.feet));
         self.men.iter().any(|(n, m)| {
-            *n != self.me && m.man && m.fall < 0.5 && m.place == place && clash(m.x, m.y, m.into(), m.feet, q, feet)
+            *n != self.me
+                && self.steed.as_ref() != Some(n)
+                && m.man
+                && m.fall < 0.5
+                && m.place == place
+                && clash(m.x, m.y, m.into(), m.feet, q, feet)
         })
     }
     /// 这个人用第几种颜色。玩家永远是金色
@@ -347,6 +360,9 @@ impl Show {
         if self.dark.0 == 0.0 {
             self.dark = (1.0, 1.0);
         }
+        let real = dt;
+        let dt = if self.still { 0.0 } else { dt };
+        self.now += real;
         self.t += dt;
         self.dt = dt;
         let t = self.t;
@@ -358,7 +374,7 @@ impl Show {
         // 幕
         let to = if w.curtain { 0.0 } else { 1.0 };
         let was = self.open;
-        self.open += (to - self.open).clamp(-dt / 2.4, dt / 2.8);
+        self.open += (to - self.open).clamp(-real / 2.4, real / 2.8);
         self.seen |= !w.curtain;
         let moving = (self.open - was).abs() > 1e-5;
         let e = (self.open / 0.8).min(1.0);
@@ -411,7 +427,7 @@ impl Show {
         if self.front && !w.jobs.is_empty() {
             self.lineup(w, c, vw, dt);
         }
-        self.kit.director(c, self.dir.0, self.dir.1, t, busy.0, false);
+        self.kit.director(c, self.dir.0, self.dir.1, self.now, busy.0, false);
         self.dwarfs(c);
         self.speech(w, !busy.0 && busy.1.is_none());
         (self.jobs, self.credit) = Default::default();
@@ -661,6 +677,9 @@ impl Show {
             }
             c => c == Clip::Wait && t < *till,
         });
+        if self.still {
+            return;
+        }
         self.charge = None;
         let mut asking = false;
         while let Some(i) = self.next() {
@@ -823,6 +842,7 @@ impl Show {
                 fall: 0.0,
                 fling: None,
                 feet: &[0],
+                ran: -9.0,
             });
             let dx = x - m.x;
             m.x += dx.clamp(-step, step);
@@ -892,10 +912,12 @@ impl Show {
                 (m.man, m.goal, m.path, m.fling) = (false, GONE, vec![], None);
             }
         }
-        // 人往该去的格子走
+        self.steed = w.steed(&self.me);
+        // 人往该去的格子走，能骑的也是
         for n in w.inside(&place) {
             let Some(p) = w.things[&n].pos else { continue };
-            let mine = n == self.me;
+            let mine = n == self.me || self.steed.as_ref() == Some(&n);
+            let ride = w.things[&n].ride;
             let man = w.things[&n].actor.is_some() && !w.things[&n].hidden;
             // 别的人这会儿站在哪儿
             let rest: Vec<(String, f32, f32, [i32; 2], &[i32])> = self
@@ -934,15 +956,18 @@ impl Show {
                 fall: if w.things[&n].down { 1.0 } else { 0.0 },
                 fling: None,
                 feet: &[0],
+                ran: -9.0,
             });
             (m.man, m.feet) = (man, w.feet(&n));
+            let side = m.flip;
             m.lie(w.things[&n].down, dt);
-            if man && m.path.is_empty() {
+            if (man || ride > 0.0) && m.path.is_empty() {
                 m.led = false;
                 m.met |= w.things[&n].turn.is_some();
                 m.turn(w.things[&n].turn.unwrap_or(w.things[&n].face));
             }
-            if m.place != place || m.goal == GONE || (w.things[&n].actor.is_none() && m.fling.is_none()) {
+            if m.place != place || m.goal == GONE || (w.things[&n].actor.is_none() && ride == 0.0 && m.fling.is_none())
+            {
                 (m.place, m.x, m.y, m.goal, m.path) = (place.clone(), p[0] as f32, p[1] as f32, p, vec![]);
             }
             if m.goal[0] < 0 {
@@ -982,7 +1007,10 @@ impl Show {
                     (m.x, m.y) = (p[0] as f32, p[1] as f32);
                 }
             }
-            let mut left = dt * if mine { 5.6 } else { 3.6 };
+            let mut left = dt * if mine { 5.6 } else { 3.6 } * if ride > 0.0 { ride } else { 1.0 };
+            if !m.path.is_empty() {
+                m.ran = t;
+            }
             while let Some(&q) = m.path.first() {
                 let (dx, dy) = (q[0] as f32 - m.x, q[1] as f32 - m.y);
                 let far = dx.abs() + dy.abs();
@@ -1022,6 +1050,10 @@ impl Show {
                     break;
                 }
             }
+            // 能骑的只画了侧面：往上往下跑，头还冲着原来那边
+            if ride > 0.0 && m.face[0] == 0 {
+                m.flip = side;
+            }
         }
         // 在别人身上的跟着那个人，先算底下的，再算上头的
         let mut up: Vec<(Vec<String>, String)> =
@@ -1038,7 +1070,8 @@ impl Show {
             let ([mut dx, dy], mut front) = w.lean_of(n);
             // 底下那个正对着、背对着：手里的朝下都在身前、朝上都在身后，背上的到正中去
             let man = w.actor(&u[0]).is_some();
-            if man && face[1] != 0 && self.men[&u[0]].fall < 0.5 {
+            let ride = w.things[&u[0]].ride > 0.0;
+            if man && !ride && face[1] != 0 && self.men[&u[0]].fall < 0.5 {
                 let hand = w.things[n].hand;
                 (dx, front) = (if hand { dx } else { 0 }, if hand { face[1] > 0 } else { front == (face[1] > 0) });
             }
@@ -1062,11 +1095,18 @@ impl Show {
                 fall: 0.0,
                 fling: None,
                 feet: &[0],
+                ran: -9.0,
             });
             m.man = false;
             m.lie(w.things[n].down, dt);
             // 坐着东西的自己转；在人身上的跟着那个人
-            let face = if man { face } else { w.things[n].turn.unwrap_or(w.things[n].face) };
+            let face = if ride {
+                [if flip { -1 } else { 1 }, 0]
+            } else if man {
+                face
+            } else {
+                w.things[n].turn.unwrap_or(w.things[n].face)
+            };
             let settle = |m: &mut Walker| {
                 m.flip = flip;
                 m.face = [0, 0];
@@ -1156,7 +1196,11 @@ impl Show {
                 m.place == place
                     && m.path.is_empty()
                     && m.face != [0, 0]
-                    && w.things.get(*n).is_some_and(|t| t.actor.is_some() && (t.turn.is_some() || t.face != m.face))
+                    && w.things.get(*n).is_some_and(|t| {
+                        (t.actor.is_some() || t.ride > 0.0)
+                            && w.steed(n).is_none()
+                            && (t.turn.is_some() || t.face != m.face)
+                    })
             })
             .map(|(n, m)| (n.clone(), m.face))
             .collect();
@@ -1259,6 +1303,25 @@ impl Show {
                 let [dx, dy] = w.lean_of(&n).0;
                 (x, y) = (x + if m.flip { -dx } else { dx } as f32, y - dy as f32);
             }
+            // 跑起来一颠一颠的，骑着的人跟着颠，脚后头扬土
+            let root = w.under(&n).pop().unwrap_or(n.clone());
+            let ride = w.things[&n].ride > 0.0;
+            let runs = w.things[&root].ride > 0.0 && self.men.get(&root).is_some_and(|r| t - r.ran < 0.12);
+            if runs {
+                if ride && (t * 11.0) as i32 != ((t - dt) * 11.0) as i32 {
+                    let back = if m.flip { 1.0 } else { -1.0 };
+                    let up = (t * 53.0).sin();
+                    self.sparks.push((
+                        x + back * (9.0 + up * 3.0),
+                        y - 2.0,
+                        back * 12.0,
+                        -9.0 - up * 4.0,
+                        t,
+                        [214, 200, 176],
+                    ));
+                }
+                y -= ((t * 9.0) as i32 % 2) as f32;
+            }
             let mut tall = 16.0;
             let bare = !w.art.contains_key(&n);
             let hand = w.things[&n].hand;
@@ -1267,7 +1330,7 @@ impl Show {
                 // 越倒越快；往背后倒，脸朝上
                 // 早先画成躺着的，就不再放倒一回
                 let a = if sw > sh && (man || w.lying(&n)) { 0.0 } else { m.fall * m.fall };
-                let folk = man || w.lying(&n);
+                let folk = man || ride || w.lying(&n);
                 let left = !folk || m.flip;
                 let gap = w.bounds(&n).map_or(0.0, |b| (b[0] - b[3]) as f32);
                 let mid = sh / 2.0 + (sw / 2.0 - gap - sh / 2.0) * a;
@@ -1281,7 +1344,7 @@ impl Show {
                     }
                 }
                 // 正面、背影是另外两张；倒下去的时候都用侧面
-                let way = if man && m.fall < 0.05 { m.face[1] } else { 0 };
+                let way = if man && !ride && m.fall < 0.05 { m.face[1] } else { 0 };
                 let key = if way == 0 {
                     n.clone()
                 } else {
@@ -1290,11 +1353,23 @@ impl Show {
                 self.pics.push(Pic {
                     flip: (folk || hand) && way == 0 && (!m.flip != (hand && w.mirror(&n))),
                     spin: if left { 90.0 } else { -90.0 } * a,
-                    ..pic(&key, (t * 4.0) as usize, x - sw / 2.0, y - mid - sh / 2.0)
+                    ..pic(
+                        &key,
+                        if !ride {
+                            (t * 4.0) as usize
+                        } else if runs {
+                            (t * 9.0) as usize
+                        } else {
+                            0
+                        },
+                        x - sw / 2.0,
+                        y - mid - sh / 2.0,
+                    )
                 });
             }
             let mine = held && w.actor(&w.things[&n].holder).is_some();
-            if !man && !mine {
+            let under = self.steed.as_ref() == Some(&n);
+            if !man && !mine && !under {
                 // 能碰的东西隔一会儿闪一下；还没画的就只有这点光
                 let p = (t * 0.45 + (hash(&n) % 97) as f32 / 97.0).fract();
                 if p < 0.16 || bare {
@@ -1302,7 +1377,7 @@ impl Show {
                     self.pics.push(pic(if two { "·闪2" } else { "·闪1" }, 0, x + 2.0, y - tall + 2.0));
                 }
             }
-            if man || (near.contains(&n) && !mine) {
+            if man || (near.contains(&n) && !mine && !under) {
                 heads.push((n, x, y - tall.max(10.0) + 1.0, y));
             }
         }
@@ -1579,10 +1654,10 @@ impl Show {
         for (i, (name, dye)) in CREW.iter().enumerate() {
             if self.crew[i] {
                 // 手上的活一件接一件，中间空一小会儿不算停
-                self.pens[i] = self.t + 1.5;
+                self.pens[i] = self.now + 1.5;
             }
             let x = self.post(i);
-            self.kit.dwarf(c, i, x, y, self.t, self.t < self.pens[i]);
+            self.kit.dwarf(c, i, x, y, self.now, self.now < self.pens[i]);
             names.push((x, name, dye[0]));
         }
         self.labels.extend(names.into_iter().map(|(x, name, color)| Label {

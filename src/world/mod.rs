@@ -54,6 +54,8 @@ pub struct Thing {
     pub within: bool,
     /// 就在那一格上，不管底下是什么：坐在画进地图的椅子上
     pub over: bool,
+    /// 骑上去、开起来有走路几倍快；0 是骑不走的
+    pub ride: f32,
     pub props: Map<String, Value>,
     /// 每个钟头涨多少
     pub rate: BTreeMap<String, f64>,
@@ -373,6 +375,11 @@ impl World {
         }
         out
     }
+    /// 他骑着、开着的那样：方向由他管。跟别人挤在一个人背上的不算
+    pub fn steed(&self, n: &str) -> Option<String> {
+        let h = &self.things.get(n)?.holder;
+        self.things.get(h).filter(|t| t.ride > 0.0 && !t.down && t.holder.is_empty()).map(|_| h.clone())
+    }
     /// 在什么里面，看不见；背着抱着的也跟着进去了
     pub fn inner(&self, n: &str) -> bool {
         self.things.get(n).is_some_and(|t| t.within)
@@ -508,6 +515,9 @@ impl World {
         }
         if let Some(w) = WAYS.iter().find(|w| t.actor.is_some() && !t.down && w.1 == t.turn.unwrap_or(t.face)) {
             s += &format!("；面朝{}", w.0);
+        }
+        if t.ride > 0.0 {
+            s += &format!("；能骑能开，有走路 {} 倍快", t.ride);
         }
         if t.hidden {
             s += "；玩家看不见";

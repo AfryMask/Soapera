@@ -39,9 +39,9 @@ pub struct Queue {
     pub quit: bool,
     /// 玩家刚说了做了什么，别等话说完，马上接
     rush: bool,
-    /// 玩家正在跟导演说话，戏先停住
+    /// 玩家在戏里打开了输入框：戏停住，谁都先不出下一招
     pub hold: bool,
-    /// 玩家正在打字，先别催
+    /// 玩家正在写戏里要说的、要做的，别抢着落幕
     pub typing: bool,
     nudged: bool,
     /// 编剧先交了地方和人，剧情还没写完
@@ -446,33 +446,39 @@ impl Core {
     /// 玩家按了方向：身子先转过去，前头堵着走不动也转
     pub fn turn(&self, w: &mut World, d: [i32; 2]) {
         let Some(me) = w.player() else { return };
-        let t = &w.things[&me];
-        if !t.down && (t.holder.is_empty() || w.actor(&t.holder).is_none()) {
-            let t = w.things.get_mut(&me).unwrap();
-            (t.face, t.turn) = (d, None);
+        let (t, steed) = (&w.things[&me], w.steed(&me));
+        if !t.down && (t.holder.is_empty() || steed.is_some() || w.actor(&t.holder).is_none()) {
+            for n in [Some(me), steed].into_iter().flatten() {
+                let t = w.things.get_mut(&n).unwrap();
+                (t.face, t.turn) = (d, None);
+            }
         }
     }
     /// 玩家走一步。走上跟别处同名的地方，就到了那一处
     pub fn step(&self, w: &mut World, d: [i32; 2], taken: impl Fn([i32; 2]) -> bool) -> bool {
         let Some(me) = w.player() else { return false };
         self.q.lock().player = Instant::now();
-        // 坐着东西的，一迈脚就下来了；在人身上、在什么里面，得等人放
+        // 骑着马、开着车，走的是它。坐着别的东西，一迈脚就下来了；在人身上、在什么里面，得等人放
+        let steed = w.steed(&me);
         let t = &w.things[&me];
         if t.down {
             return false;
         }
-        if !t.holder.is_empty() && (t.within || w.actor(&t.holder).is_some()) {
+        if steed.is_none() && !t.holder.is_empty() && (t.within || w.actor(&t.holder).is_some()) {
             return false;
         }
         let (from, Some(p)) = (w.place_of(&me), w.pos_of(&me)) else { return false };
         let q = [p[0] + d[0], p[1] + d[1]];
+        let who = steed.clone().unwrap_or(me.clone());
         // 有人挡着就是过不去，走到半道的人也算
-        if !w.free(&from, q, &me) || taken(q) {
+        if !w.free(&from, q, &who) || taken(q) {
             return false;
         }
-        let t = w.things.get_mut(&me).unwrap();
+        let t = w.things.get_mut(&who).unwrap();
         (t.pos, t.place, t.holder) = (Some(q), from.clone(), String::new());
-        (t.over, t.lean, t.front) = (false, None, None);
+        if steed.is_none() {
+            (t.over, t.lean, t.front) = (false, None, None);
+        }
         let to = w
             .layout(&from)
             .and_then(|l| l.spots.iter().find(|(_, s)| **s == q))
@@ -481,10 +487,10 @@ impl Core {
         if let Some(to) = to {
             let at = serde_json::json!(from);
             let at = if w.layout(&to).unwrap().spots.contains_key(&from) { at } else { serde_json::Value::Null };
-            w.things.get_mut(&me).unwrap().place = to.clone();
-            let pos = w.locate(&me, &to, &at).unwrap_or(None);
+            w.things.get_mut(&who).unwrap().place = to.clone();
+            let pos = w.locate(&who, &to, &at).unwrap_or(None);
             // 别正好落在回去的那一格上
-            w.things.get_mut(&me).unwrap().pos = pos;
+            w.things.get_mut(&who).unwrap().pos = pos;
             w.note("账本", &me, "", &to, &format!("从{from}到了{to}"), true);
             self.wake(format!("玩家（{me}）从{from}走到了{to}"));
         }
@@ -498,6 +504,7 @@ impl Core {
     pub fn hold(&self, on: bool, typing: bool) {
         let mut q = self.q.lock();
         (q.hold, q.typing) = (on, typing);
+        self.cv.notify_all();
     }
     /// 谁正在想：导演、台上的演员，可能两个都在想
     pub fn thinking(&self) -> (bool, Option<String>) {
@@ -580,7 +587,7 @@ impl Core {
                 let l = std::mem::take(&mut q.later);
                 q.events.extend(l);
             }
-            if !run || q.typing || q.on_stage || q.acting.is_some() || !q.actors.is_empty() || self.sound.left() > 0 {
+            if !run || q.on_stage || q.acting.is_some() || !q.actors.is_empty() || self.sound.left() > 0 {
                 q.last = Instant::now();
             } else if q.events.is_empty()
                 && q.last.elapsed().as_secs_f32() > cold
@@ -611,7 +618,8 @@ impl Core {
             }
             // 台上的话还没说完两句，先别往下赶，免得戏跑到话前头去
             let t = Instant::now();
-            while !q.rush && !q.quit && self.sound.left() > 1 && t.elapsed().as_secs() < 25 {
+            // 玩家正打着字，戏停着，等他打完
+            while !q.quit && (q.hold || !q.rush && self.sound.left() > 1 && t.elapsed().as_secs() < 25) {
                 self.cv.wait_for(&mut q, Duration::from_millis(150));
             }
             q.rush = false;

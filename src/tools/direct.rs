@@ -31,6 +31,32 @@ impl Drop for Held<'_> {
 }
 
 pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
+    // 挪骑着马的人，就是叫他骑着过去；打飞、打倒的才从马上下来
+    let (mut own, mut rode) = (a.clone(), None);
+    if name == "set"
+        && ["at", "place"].iter().any(|k| a.get(k).is_some())
+        && ["on", "holder"].iter().all(|k| a.get(k).is_none())
+        && a["force"] != true
+        && a["down"] != true
+    {
+        let steed = {
+            let w = core.w.lock();
+            w.steed(st(a, "name")).filter(|_| !w.object(st(a, "place")))
+        };
+        if let Some(s) = steed {
+            let mut m = json!({"name": s});
+            for k in ["at", "place"] {
+                if let Some(v) = own.as_object_mut().and_then(|o| o.remove(k)) {
+                    m[k] = v;
+                }
+            }
+            rode = Some(direct(core, "set", &m)?);
+        }
+    }
+    if let Some(r) = rode.filter(|_| own.as_object().is_some_and(|o| o.keys().all(|k| k == "name" || k == "force"))) {
+        return Ok(r);
+    }
+    let a = &own;
     let early = core.q.lock().early;
     let w = core.w.lock();
     let mut held = Held { was: (w.things.clone(), w.tune.clone(), (w.curtain, w.ended)), w };
@@ -141,6 +167,9 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
             if let Some(b) = a["down"].as_bool() {
                 t.down = b;
             }
+            if let Some(v) = a["ride"].as_f64() {
+                t.ride = if v > 0.0 { v.clamp(0.3, 6.0) as f32 } else { 0.0 };
+            }
             if let Some(v) = a["face"].as_str().filter(|v| !v.is_empty()) {
                 t.turn = Some(crate::world::WAYS.iter().find(|w| w.0 == v).ok_or("face 只能写上、下、左、右")?.1);
             }
@@ -184,7 +213,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 let r = r.and_then(|p| {
                     let from = old
                         .as_ref()
-                        .filter(|o| o.actor.is_some() && a["force"] != true && !t.down)
+                        .filter(|o| (o.actor.is_some() || t.ride > 0.0) && a["force"] != true && !t.down)
                         .and_then(|o| Some((o.place.clone(), o.pos?)));
                     let who = match (from, p) {
                         (Some((at, q)), Some(p)) if at == t.place => w.blocked(&at, q, p, &me),
@@ -232,7 +261,16 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                     } else {
                         format!("。它现在搁在{by}旁边的地上；要是在{by}身上，改用 holder")
                     }
-                ) + if held && w.player().as_ref() == Some(&me) {
+                ) + if held
+                    && w.things[&me].actor.is_some()
+                    && w.things[h].ride == 0.0
+                    && w.actor(h).is_none()
+                    && ["马", "驴", "骡", "驼", "车", "船", "舟", "艇", "鹤", "剑", "云"].iter().any(|c| h.contains(c))
+                {
+                    "。它要是能骑着、开着跑，给它写上 ride，不然一迈步就下来了"
+                } else if held && w.steed(&me).is_some() {
+                    ""
+                } else if held && w.player().as_ref() == Some(&me) {
                     if within || w.actor(h).is_some() {
                         "。玩家这会儿自己走不了，你放他下来、出来才行"
                     } else {

@@ -106,7 +106,7 @@ impl Core {
                 self.cv.wait(&mut q);
             }
             let t = Instant::now();
-            while !q.rush && !q.quit && self.sound.left() > 1 && t.elapsed().as_secs() < 25 {
+            while !q.quit && (q.hold || !q.rush && self.sound.left() > 1 && t.elapsed().as_secs() < 25) {
                 self.cv.wait_for(&mut q, Duration::from_millis(150));
             }
             if q.quit {

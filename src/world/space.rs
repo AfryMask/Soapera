@@ -48,7 +48,7 @@ impl World {
         if self.big(n) > 1 {
             return [if self.big(n) == 2 { 8 } else { 0 }, 0];
         }
-        if self.things.get(n).is_none_or(|t| t.actor.is_some() || !t.holder.is_empty()) {
+        if self.things.get(n).is_none_or(|t| t.actor.is_some() || !t.holder.is_empty() || t.ride > 0.0) {
             return [0, 0];
         }
         let [w, h] = self.cells(n);
@@ -57,7 +57,9 @@ impl World {
     /// 跟洞口一样大的东西（门、窗、栅栏），正好嵌进去
     pub fn snug(&mut self, n: &str) {
         self.hang(n);
-        let Some(t) = self.things.get(n).filter(|t| t.actor.is_none() && t.holder.is_empty()) else { return };
+        let Some(t) = self.things.get(n).filter(|t| t.actor.is_none() && t.holder.is_empty() && t.ride == 0.0) else {
+            return;
+        };
         let (Some(p), Some(l), [w, h]) = (t.pos, self.layout(&t.place), self.cells(n)) else { return };
         if !self.art.contains_key(n) {
             return;

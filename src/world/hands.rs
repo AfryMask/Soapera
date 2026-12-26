@@ -10,7 +10,10 @@ impl World {
         }
         let back = !t.holder.is_empty() && self.actor(&t.holder).is_some();
         let k = self.big(&t.holder);
-        let d = if back {
+        let mount = t.actor.is_some() && self.things.get(&t.holder).is_some_and(|h| h.ride > 0.0);
+        let d = if let Some(up) = mount.then(|| self.saddle(&t.holder)).flatten() {
+            return (t.lean.unwrap_or([0, up]), t.front.unwrap_or(true));
+        } else if back {
             [-4 * k, 7 * k]
         } else if t.holder.is_empty() && !t.over {
             [0, 0]
@@ -18,6 +21,18 @@ impl World {
             [0, 5]
         };
         (t.lean.unwrap_or(d), t.front.unwrap_or(!back))
+    }
+    /// 骑上去脚底离地多高：找背上最凹的那一处，坐下去两条腿垂在两边；矮的、平的就站在上头
+    fn saddle(&self, n: &str) -> Option<i32> {
+        let [w, h, l, r, ..] = self.bounds(n)?;
+        let f = &self.art[n].frames[0];
+        let mid = (l + r) / 2;
+        let back = (mid - 3..=mid + 3)
+            .filter(|x| (0..w).contains(x))
+            .filter_map(|x| f.iter().position(|row| row.chars().nth(x as usize).is_some_and(|c| c != '.')))
+            .max()
+            .map(|y| h - y as i32)?;
+        Some(if back < 10 { back - 2 } else { back - 7 }.max(0))
     }
     /// 他手里拿着的
     pub fn hands(&self, who: &str) -> Vec<String> {

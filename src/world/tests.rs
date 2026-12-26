@@ -251,3 +251,26 @@ fn tall_wall() {
         w.things.get_mut(&format!("人{i}")).unwrap().pos = Some(p);
     }
 }
+#[test]
+fn ride() {
+    let mut w = hall();
+    put(&mut w, "甲", true, serde_json::json!([1, 1]));
+    put(&mut w, "马", false, serde_json::json!([4, 2]));
+    // 马背在离地 12 个点的地方，头高出来一截
+    let mut px = vec![format!("{}{}", "k".repeat(8), ".".repeat(24)); 12];
+    px.extend(vec!["k".repeat(32); 12]);
+    w.art.insert("马".into(), Art { frames: vec![px], ..Default::default() });
+    let on = |w: &mut World| {
+        let t = w.things.get_mut("甲").unwrap();
+        (t.holder, t.pos, t.place) = ("马".into(), None, String::new());
+    };
+    on(&mut w);
+    assert_eq!(w.steed("甲"), None);
+    w.things.get_mut("马").unwrap().ride = 2.5;
+    assert_eq!(w.steed("甲").as_deref(), Some("马"));
+    assert_eq!((w.pos_of("甲"), w.lean_of("甲")), (Some([4, 2]), ([0, 5], true)));
+    // 马脚下那格不算被自己堵着；马倒了就骑不成
+    assert!(w.free("厅", [5, 2], "马"));
+    w.things.get_mut("马").unwrap().down = true;
+    assert_eq!(w.steed("甲"), None);
+}

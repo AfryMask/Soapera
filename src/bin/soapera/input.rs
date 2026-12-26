@@ -171,14 +171,16 @@ pub(super) fn logic(mut g: ResMut<Game>, time: Res<Time<Real>>) {
 pub(super) fn walk(g: &mut Game, d: [i32; 2]) -> bool {
     let mut w = g.core.w.lock();
     let Some(me) = w.player() else { return false };
-    let at = |w: &soapera::world::World| (w.things[&me].place.clone(), w.things[&me].pos);
     g.core.turn(&mut w, d);
     g.show.flip(&mut w);
     let ok = w.things.contains_key(&me) && {
         g.core.turn(&mut w, d);
+        // 骑着马的，挪的是马
+        let who = w.steed(&me).unwrap_or(me);
+        let at = |w: &soapera::world::World| (w.things[&who].place.clone(), w.things[&who].pos);
         let from = at(&w);
         let ok = g.show.arrived() && g.core.step(&mut w, d, |q| g.show.taken(q));
-        g.show.follow(&me, &from, &at(&w));
+        g.show.follow(&who, &from, &at(&w));
         ok
     };
     g.show.flip(&mut w);
