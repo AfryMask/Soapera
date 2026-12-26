@@ -1,4 +1,4 @@
-//! 戏外的界面：导演要摆的面板、对话记录、右下角的按键图。
+//! 戏外的界面：导演要摆的面板、右下角的按键图。
 use super::*;
 
 #[derive(Clone, PartialEq)]
@@ -167,66 +167,6 @@ pub(super) fn panels(
             g.rows[i] = rows[i].clone();
         }
     }
-}
-/// 对话记录：最新的在最下面，每个人的名字一种颜色
-pub(super) fn history(
-    mut g: ResMut<Game>,
-    mut commands: Commands,
-    mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
-    q: Query<(Entity, &Part)>,
-) {
-    let g = &mut *g;
-    let up: f32 = wheel.read().map(|w| w.y).sum();
-    // 滚轮往上翻，记录就出来；翻回最底下再往下，就收起来
-    if !g.show.drawer {
-        if up > 0.0 && g.show.open > 0.95 && !g.show.past.is_empty() {
-            (g.show.drawer, g.back) = (true, 0);
-        }
-        return;
-    }
-    if up < 0.0 && g.back == 0 {
-        g.show.drawer = false;
-        return;
-    }
-    if up != 0.0 {
-        g.back =
-            if up > 0.0 { (g.back + 1).min(g.show.past.len().saturating_sub(4)) } else { g.back.saturating_sub(1) };
-    }
-    if g.shown == (g.show.past.len(), g.back) && g.back + g.shown.0 > 0 {
-        return;
-    }
-    // 正往回翻着，来了新的也别把他拽回来
-    if g.back > 0 && up == 0.0 {
-        g.back += g.show.past.len().saturating_sub(g.shown.0);
-    }
-    g.shown = (g.show.past.len(), g.back);
-    let Some((e, _)) = q.iter().find(|q| *q.1 == Part::PastRows) else { return };
-    let end = g.show.past.len().saturating_sub(g.back);
-    let list = g.show.past[end.saturating_sub(24)..end].to_vec();
-    let font = TextFont { font: g.face.clone().into(), font_size: FontSize::Px(FONT), ..default() };
-    let one = |p: &mut ChildSpawnerCommands, t: String, c: [u8; 3]| {
-        _ = p.spawn((Text::new(t), font.clone(), TextColor(rgb(c))))
-    };
-    commands.entity(e).despawn_related::<Children>().with_children(|p| {
-        for l in list {
-            let c = match l.who.as_str() {
-                "导演" => DIM,
-                "你" => HUES[0].0,
-                n => HUES[g.show.hue(n)].0,
-            };
-            p.spawn(Node { flex_direction: FlexDirection::Column, flex_shrink: 0.0, ..default() }).with_children(|p| {
-                match l.kind {
-                    "幕" => one(p, format!("—— {} ——", l.text), GOLD),
-                    "导演" => one(p, format!("导演：{}", l.text), DIM),
-                    "做" => one(p, format!("{}（{}）", l.who, l.text), c),
-                    _ => {
-                        one(p, if l.to.is_empty() { l.who } else { format!("{} → {}", l.who, l.to) }, c);
-                        one(p, l.text, TEXT);
-                    }
-                }
-            });
-        }
-    });
 }
 /// 右下角的按键图：WASD 走路，E 做事，回车说话；停下来等他的时候多一个空格
 pub(super) fn guide(

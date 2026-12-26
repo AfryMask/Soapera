@@ -16,7 +16,7 @@ pub(super) fn picture(
     let (w, h) = (win.width().max(320.0), win.height().max(240.0));
     let k = (h / 200.0).round().max(2.0);
     let (cw, ch) = ((w / k).ceil() as i32, (h / k).ceil() as i32);
-    g.show.k = k;
+    (g.show.k, g.show.sf) = (k, win.scale_factor());
     let mut c = Canvas::new(cw, ch);
     let busy = g.core.thinking();
     {
@@ -71,8 +71,9 @@ pub(super) fn picture(
     }
     // 落在屏幕真实的点上，边才不糊
     let sf = win.scale_factor();
-    let snap = |v: f32| px((v * k * sf).round() / sf);
-    let (l, t) = (snap(-g.show.cam.0), snap(-g.show.cam.1));
+    let z = g.show.z;
+    let snap = |v: f32, k: f32| px((v * k * sf).round() / sf);
+    let (l, t) = (snap(-g.show.cam.0, z), snap(-g.show.cam.1, z));
     if ground.left != l || ground.top != t {
         (ground.left, ground.top) = (l, t);
     }
@@ -84,10 +85,11 @@ pub(super) fn picture(
         };
         see(&mut v, true);
         let (img, w, h) = &art[a.frame % art.len()];
+        let k = if p.0 { k } else { z };
         let want = Node {
             position_type: PositionType::Absolute,
-            left: snap(a.x),
-            top: snap(a.y),
+            left: snap(a.x, k),
+            top: snap(a.y, k),
             width: px(w * k),
             height: px(h * k),
             ..default()
@@ -107,10 +109,10 @@ pub(super) fn picture(
     if let Some((c, x, y)) = g.show.glow.take() {
         let want = Node {
             position_type: PositionType::Absolute,
-            left: snap(x as f32),
-            top: snap(y as f32),
-            width: px(c.w as f32 * k),
-            height: px(c.h as f32 * k),
+            left: snap(x as f32, z),
+            top: snap(y as f32, z),
+            width: px(c.w as f32 * z),
+            height: px(c.h as f32 * z),
             ..default()
         };
         if *glow.0 != want {
@@ -263,18 +265,6 @@ pub(super) fn words(
             Part::JobsText => {
                 if let Some(mut t) = t {
                     put(&mut t, &s.jobs);
-                }
-            }
-            Part::Past => {
-                see(&mut v, s.side > 0.0);
-                let (hh, r) = (px(h - s.stage as f32 * k), px(s.side - DRAWER));
-                if n.height != hh || n.right != r {
-                    (n.height, n.right) = (hh, r);
-                }
-            }
-            Part::Right => {
-                if n.right != px(16.0 + s.side) {
-                    n.right = px(16.0 + s.side);
                 }
             }
             Part::Card => {

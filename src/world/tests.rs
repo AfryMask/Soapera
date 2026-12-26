@@ -218,3 +218,36 @@ fn gate() {
     let f = &w.art["城门"].frames[0];
     assert_eq!((f.len(), f[0].len(), &f[0][..1], &f[31][..1], w.things["城门"].pos), (32, 32, ".", "a", Some([4, 3])));
 }
+/// 城墙砌高了削到三行，东西跟着挪；城楼上挤不下，也不会隔着墙掉进门洞
+#[test]
+fn tall_wall() {
+    let mut w = hall();
+    let l = w.art.get_mut("厅").unwrap().layout.as_mut().unwrap();
+    l.tiles.insert("W".into(), Tile { name: "城墙".into(), solid: true, edge: "城墙".into(), ..Default::default() });
+    let wall = "WWWWWWWWWW";
+    let gate = "WWWW...WWW";
+    l.rows =
+        ["..........", "..........", wall, wall, gate, gate, gate, "..........", ".........."].map(Into::into).into();
+    l.spots = BTreeMap::from([("城楼".into(), [5, 1]), ("门外".into(), [5, 7])]);
+    l.big.insert("城楼".into(), Big { size: [2, 2], at: vec![[0, 0]], solid: true, ..Default::default() });
+    l.big.insert("旗".into(), Big { size: [1, 1], at: vec![[8, 6]], ..Default::default() });
+    w.things.insert("兵".into(), Thing { place: "厅".into(), pos: Some([5, 7]), ..Default::default() });
+    w.things.insert("楼上".into(), Thing { place: "厅".into(), pos: Some([5, 1]), ..Default::default() });
+    w.tidy();
+    let l = w.layout("厅").unwrap();
+    assert_eq!(l.rows[1..6], ["..........", wall, gate, gate, ".........."], "{:?}", l.rows);
+    assert_eq!(
+        (l.spots["门外"], l.spots["城楼"], l.big["旗"].at[0], l.big["城楼"].at[0]),
+        ([5, 5], [5, 1], [8, 4], [0, 0])
+    );
+    assert_eq!((w.things["兵"].pos, w.things["楼上"].pos), (Some([5, 5]), Some([5, 1])));
+    for i in 0..7 {
+        w.things.insert(
+            format!("人{i}"),
+            Thing { place: "厅".into(), actor: Some(Actor::default()), ..Default::default() },
+        );
+        let p = w.locate(&format!("人{i}"), "厅", &Value::from("城楼")).unwrap().unwrap();
+        assert!(p[1] < 2, "第 {i} 个掉到了 {p:?}");
+        w.things.get_mut(&format!("人{i}")).unwrap().pos = Some(p);
+    }
+}

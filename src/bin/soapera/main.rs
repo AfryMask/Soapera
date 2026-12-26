@@ -83,8 +83,6 @@ enum Part {
     Bar,
     BarName,
     Ghost,
-    Past,
-    PastRows,
     Jobs,
     JobsText,
     Keys,
@@ -105,9 +103,6 @@ struct Game {
     wait: u8,
     pinyin: f64,
     rows: [Vec<Row_>; 2],
-    /// 对话记录：往回翻了几条；现在摆着的是哪几条
-    back: usize,
-    shown: (usize, usize),
     /// 右下角的按键图
     caps: Vec<(String, String)>,
     icons: HashMap<(String, u32), Handle<Image>>,
@@ -168,11 +163,11 @@ fn main() {
             (
                 input::keys,
                 input::clicks,
+                input::zoom,
                 input::logic,
                 screen::picture,
                 screen::words,
                 panels::panels,
-                panels::history,
                 panels::guide,
                 film::button,
                 audio::voice,
@@ -324,46 +319,6 @@ fn setup(
                 Part::Credit,
             ));
         });
-    // 对话记录：从右边拉出来
-    commands
-        .spawn((
-            Node {
-                top: px(0),
-                right: px(0),
-                width: px(DRAWER),
-                flex_direction: FlexDirection::Column,
-                padding: px(16).all(),
-                row_gap: px(10),
-                border: UiRect::left(px(3)),
-                overflow: Overflow::clip(),
-                ..abs()
-            },
-            BackgroundColor(rgb(INK)),
-            BorderColor::from(rgb(LINE)),
-            GlobalZIndex(22),
-            Visibility::Hidden,
-            Part::Past,
-        ))
-        .with_children(|p| {
-            p.spawn((
-                Text::new("对话记录　滚轮往回翻"),
-                font(FONT),
-                TextColor(rgb(DIM)),
-                Node { flex_shrink: 0.0, ..default() },
-            ));
-            p.spawn((
-                Node {
-                    flex_grow: 1.0,
-                    min_height: px(0),
-                    flex_direction: FlexDirection::Column,
-                    justify_content: JustifyContent::FlexEnd,
-                    row_gap: px(10),
-                    overflow: Overflow::clip(),
-                    ..default()
-                },
-                Part::PastRows,
-            ));
-        });
     // 戏名
     commands
         .spawn((
@@ -486,8 +441,6 @@ fn setup(
         wait: 0,
         pinyin: -1.0,
         rows: default(),
-        back: 0,
-        shown: (0, 0),
         caps: default(),
         icons: default(),
         art: default(),

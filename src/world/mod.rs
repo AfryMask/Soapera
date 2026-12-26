@@ -6,7 +6,7 @@ pub use wall::{DOORS, bow};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,7 +137,7 @@ impl Layout {
         // 单画了一种图块、方方正正的一小片
         let c = self.tile(p)?.0;
         if c.to_string() != self.ground {
-            let (mut seen, mut todo) = (std::collections::HashSet::from([p]), vec![p]);
+            let (mut seen, mut todo) = (HashSet::from([p]), vec![p]);
             while let Some([x, y]) = todo.pop().filter(|_| seen.len() < 30) {
                 for q in [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]] {
                     if self.tile(q).is_some_and(|t| t.0 == c) && seen.insert(q) {

@@ -40,7 +40,7 @@ scripts/setup-voice.sh                                    # optional local voice
 | E | Do something |
 | Space | Pass when the play is waiting for you |
 | Click the director | Talk to him out of character |
-| Scroll up | Dialogue history |
+| Scroll wheel | Up to zoom in, down to zoom out until the whole map shows |
 | Click 录制 (bottom right) | Record; click again to save, then click 看片子 to find the file. The button hides while recording: move the mouse there to see it. Needs [ffmpeg](https://ffmpeg.org) |
 
 ## Licence

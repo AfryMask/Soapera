@@ -197,8 +197,30 @@ impl World {
                 && a[1].max(b[1]) + 4 < a[3].min(b[3])
         })
     }
-    /// 离 p 最近、站得下的一格
+    /// 跟 p 连成一片、中间不隔墙的格子。p 自己是墙，就从离它最近的空地算起
+    fn region(&self, place: &str, p: [i32; 2]) -> HashSet<[i32; 2]> {
+        let Some(l) = self.layout(place) else { return Default::default() };
+        let all =
+            l.rows.iter().enumerate().flat_map(|(y, r)| (0..r.chars().count()).map(move |x| [x as i32, y as i32]));
+        let open: HashSet<[i32; 2]> = all.filter(|q| !l.solid(*q)).collect();
+        let far = |q: &[i32; 2]| ((q[0] - p[0]).pow(2) + (q[1] - p[1]).pow(2), *q);
+        let mut todo: Vec<_> = open.iter().copied().min_by_key(far).into_iter().collect();
+        let mut out: HashSet<_> = todo.iter().copied().collect();
+        while let Some([x, y]) = todo.pop() {
+            for q in [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]] {
+                if open.contains(&q) && out.insert(q) {
+                    todo.push(q);
+                }
+            }
+        }
+        out
+    }
+    /// 离 p 最近、站得下的一格。先在这一片里找，别隔着墙：城楼上挤不下，不能挪到城门洞里去
     pub fn near(&self, place: &str, p: [i32; 2], me: &str) -> Option<[i32; 2]> {
+        let here = self.region(place, p);
+        self.nearest(place, p, me, |q| here.contains(&q)).or_else(|| self.nearest(place, p, me, |_| true))
+    }
+    fn nearest(&self, place: &str, p: [i32; 2], me: &str, ok: impl Fn([i32; 2]) -> bool) -> Option<[i32; 2]> {
         let mut best: Option<(i32, [i32; 2])> = None;
         let l = self.layout(place)?;
         let man = self.actor(me).is_some();
@@ -211,7 +233,8 @@ impl World {
                     + if man && q != p && self.choke(place, q, me) { 7 } else { 0 };
                 // 东西找地方，别摞在别的东西上，也别堵着过道
                 let ok = || {
-                    self.free(place, q, me)
+                    ok(q)
+                        && self.free(place, q, me)
                         && self.fits(place, q, me)
                         && (man || (!self.choke(place, q, me) && !self.others(place, me).any(|(_, _, o)| o == q)))
                 };
@@ -298,6 +321,26 @@ impl World {
         for p in all {
             if let Some(l) = self.art.get_mut(&p).and_then(|a| a.layout.as_mut()) {
                 l.mason();
+                let cut = l.trim();
+                for t in self.things.values_mut().filter(|t| t.place == p) {
+                    for y in &cut {
+                        t.pos.iter_mut().filter(|q| q[1] >= *y).for_each(|q| q[1] -= 1);
+                        if let Some(v) = t.at.get(1).and_then(Value::as_i64).filter(|v| *v >= *y as i64) {
+                            t.at[1] = (v - 1).into();
+                        }
+                    }
+                }
+            }
+            // 早先隔着墙挪错了地方的东西，照导演写的地名重新摆
+            for n in self.inside(&p) {
+                let t = &self.things[&n];
+                let spot = t.at.as_str().and_then(|s| self.layout(&p)?.spots.get(s).copied());
+                if let (None, false, Some(at), Some(s)) = (&t.actor, t.solid || t.over, t.pos, spot)
+                    && !self.wall(&p, at)
+                    && !self.region(&p, s).contains(&at)
+                {
+                    self.things.get_mut(&n).unwrap().pos = None;
+                }
             }
             self.settle(&p);
         }

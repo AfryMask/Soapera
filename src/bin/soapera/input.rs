@@ -1,5 +1,6 @@
 //! 键盘、鼠标、输入框。
 use super::*;
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 
 /// 键盘：输入框开着就归输入框，关着才走路
 pub(super) fn keys(
@@ -139,6 +140,15 @@ pub(super) fn clicks(
         }
         Some(Act::Does(t)) => g.core.player("做", &t),
         None => {}
+    }
+}
+/// 滚轮：往上放大，往下拉远
+pub(super) fn zoom(mut g: ResMut<Game>, mut wheel: MessageReader<MouseWheel>) {
+    // 鼠标一格算一步；触控板给的是点数，攒够了算一步
+    let by = |w: &MouseWheel| if w.unit == MouseScrollUnit::Line { w.y } else { w.y / 24.0 };
+    let up: f32 = wheel.read().map(by).sum();
+    if up != 0.0 && g.show.open > 0.95 {
+        g.show.roll += up.clamp(-3.0, 3.0);
     }
 }
 /// 该不该露出输入框

@@ -41,20 +41,10 @@ pub struct Label {
     /// 气泡第一行写谁说的
     pub name: String,
 }
-/// 说过的一句，记录里翻得到
-#[derive(Clone, PartialEq)]
-pub struct Past {
-    pub who: String,
-    pub to: String,
-    pub text: String,
-    pub kind: &'static str,
-}
 pub const FONT: f32 = 18.0;
 /// 气泡最宽多少，字离边多远
 pub const WIDE: f32 = 380.0;
 pub const PAD: (f32, f32) = (12.0, 7.0);
-/// 对话记录有多宽
-pub const DRAWER: f32 = 400.0;
 /// 每个人一种颜色：深底上用前一个，气泡里用后一个
 pub const HUES: [([u8; 3], [u8; 3]); 8] = [
     ([240, 206, 120], [146, 92, 10]),
@@ -165,6 +155,19 @@ struct Say {
 #[derive(Default)]
 pub struct Show {
     pub k: f32,
+    /// 屏幕上一个点等于几个真实的点
+    pub sf: f32,
+    /// 戏里一个像素放多大，滚轮能调；舞台照旧用 k
+    pub z: f32,
+    /// 玩家自己滚到了多大，没滚过就看地图定
+    zoom: Option<f32>,
+    /// 滚了还没用掉的
+    pub roll: f32,
+    zooming: bool,
+    /// 上一帧在哪张地图
+    was: String,
+    /// 戏的那块画面在地图上有多宽多高
+    room: (i32, i32),
     /// 台面有多宽
     pub vw: i32,
     /// 幕拉开多少
@@ -205,19 +208,14 @@ pub struct Show {
     pub rows: usize,
     /// 有人刚说的话跟导演的气泡压上了，导演的先收一收
     yield_: bool,
-    /// 说过的话，从头到尾
-    pub past: Vec<Past>,
     /// 谁先出场，颜色按这个排
     folk: Vec<String>,
     /// 站在舞台上的一排，先来的站前头
     queue: Vec<String>,
-    /// 对话记录开着没有，现在拉出来多宽
-    pub drawer: bool,
     /// 走到半道被堵住的：谁、停在哪一格、被谁堵的
     pub stuck: Vec<(String, [i32; 2], String)>,
     /// 谁转了身，朝哪边
     pub turned: Vec<(String, [i32; 2])>,
-    pub side: f32,
     pub card: Option<(String, f32)>,
     t: f32,
     dt: f32,
@@ -341,15 +339,17 @@ impl Show {
         self.stage = TALL - ((TALL - FLOOR) as f32 * e * e * (3.0 - 2.0 * e)).round() as i32;
         self.vw = c.w;
         let vw = self.vw;
-        let to = if self.drawer && self.open > 0.95 { DRAWER } else { 0.0 };
-        let was_side = self.side;
-        self.side += (to - self.side).clamp(-dt * 1800.0, dt * 1800.0);
         self.labels.clear();
         self.pics.clear();
         self.cast.clear();
         self.glow = None;
         if self.open > 0.0 {
             self.scene(w, c.h, dt, &busy.1);
+            // 戏里的字跟着戏的大小算，换成舞台的
+            let r = self.z / self.k;
+            for l in &mut self.labels {
+                (l.x, l.y) = (l.x * r, l.y * r);
+            }
         }
         self.behind = if self.open < 1.0 { self.labels.len() } else { 0 };
         self.dark.0 += (self.dark.1 - self.dark.0).clamp(-dt, dt);
@@ -366,7 +366,7 @@ impl Show {
             self.cam.1 += (t * 47.0).cos() * a * 0.7;
         }
         self.lively = moving
-            || self.side != was_side
+            || self.zooming
             || self.shake > 0.0
             || self.flash > 0.0
             || !self.sparks.is_empty()
@@ -463,20 +463,12 @@ impl Show {
                     self.read = text.parse().ok();
                     self.folk.clear();
                     self.queue.clear();
-                    self.past = w.log[..self.read.unwrap_or(0).min(w.log.len())].iter().filter_map(past).collect();
                 }
                 _ => {}
             }
         }
-        // 翻开存档时，以前的不再说一遍，记录里还留着
-        let from = match self.read {
-            Some(n) => n,
-            None => {
-                let n = if w.log.len() > 12 { w.log.len() } else { 0 };
-                self.past = w.log[..n].iter().filter_map(past).collect();
-                n
-            }
-        };
+        // 翻开存档时，以前的不再说一遍
+        let from = self.read.unwrap_or(if w.log.len() > 12 { w.log.len() } else { 0 });
         let on = !w.no_voice && self.sound.as_ref().is_some_and(|s| s.on);
         let cue = |kind, who: &str, to: &str, text: &str, tone: &str| Cue {
             kind,
@@ -497,7 +489,6 @@ impl Show {
             match l.kind.as_str() {
                 // 玩家自己的，说了就算
                 _ if !l.secret && (l.who == self.me || l.who == "玩家") => {
-                    self.past.extend(past(l));
                     if l.kind == "说" {
                         let n = l.text.chars().count() as f32;
                         self.said.insert(
@@ -518,7 +509,6 @@ impl Show {
                 "画面" if l.text.starts_with("过了") => {
                     self.cues.push_back(Cue { mute: true, ..cue("旁白", "导演", "", &l.text, "") })
                 }
-                "画面" => self.past.extend(past(l)),
                 "特效" => self.cues.push_back(cue("特效", &l.who, "", &l.text, &l.to)),
                 "音效" if self.sound.as_ref().is_some_and(|s| s.on) => {
                     self.cues.push_back(cue("音效", &l.who, "", &l.text, &l.to))
@@ -616,12 +606,6 @@ impl Show {
         };
         self.until = self.t + secs + 0.2;
         self.free = self.t + 1.0;
-        self.past.push(Past {
-            who: c.who.clone(),
-            to: c.to.clone(),
-            text: c.text.clone(),
-            kind: if c.kind == "说" { "说" } else { "导演" },
-        });
         let till = self.until + 2.0;
         self.said.insert(c.who, Say { to: c.to, text: c.text, born: self.t, till });
     }
@@ -693,7 +677,7 @@ impl Show {
                 spin: 0.0,
             });
             // 挤在一起写不下的名字就不写了
-            let half = n.chars().count() as f32 * FONT / 2.0 / self.k + 1.0;
+            let half = n.chars().count() as f32 * FONT / 2.0 / self.z + 1.0;
             let at = (x - half, x + half, y as f32);
             if names.iter().any(|o| o.2 == at.2 && o.0 < at.1 && at.0 < o.1) {
                 continue;
@@ -716,6 +700,27 @@ impl Show {
         let Some(l) = w.layout(&place) else { return };
         let (mw, mh) = (l.rows[0].chars().count() as i32 * 16, l.rows.len() as i32 * 16);
         let t = self.t;
+        // 一开始尽量让整张地图的高都看得见，最多比平常小四分之一；玩家滚了滚轮就听他的，
+        // 最远看到整张地图，最近放大一倍。停下来的时候每个像素都是整数个真实的点
+        let (wide, deep) = (self.vw as f32 * self.k, (high - FLOOR) as f32 * self.k);
+        let fit = |v: f32| ((v * self.sf).floor() as i32).max(1);
+        let (base, tall) = (fit(self.k), fit(deep / mh as f32));
+        let least = (base * 3 + 3) / 4;
+        let auto = tall.clamp(least, base);
+        let step = self.roll.trunc() as i32;
+        self.roll -= step as f32;
+        if step != 0 {
+            let far = least.min(tall.min(fit(wide / mw as f32)));
+            let now = self.zoom.map_or(auto, |z| (z * self.sf).round() as i32);
+            self.zoom = Some((now + step).clamp(far, base * 2) as f32 / self.sf);
+        }
+        let to = self.zoom.unwrap_or(auto as f32 / self.sf);
+        self.z += (to - self.z) * (1.0 - (-dt * 16.0).exp());
+        if self.was != place || (to - self.z).abs() < 0.03 {
+            (self.z, self.was) = (to, place.clone());
+        }
+        self.zooming = self.z != to;
+        self.room = ((wide / self.z).ceil() as i32, (deep / self.z).ceil() as i32);
         // 被删掉的、去了别处的不再占地方；位置留着，他身上没放完的特效还要用
         for (n, m) in self.men.iter_mut().filter(|(n, m)| m.place == place && w.place_of(n) != place) {
             if !n.starts_with("台:") {
@@ -991,9 +996,8 @@ impl Show {
                 (p - view as f32 / 2.0).clamp(0.0, (map - view) as f32)
             }
         };
-        // 对话记录拉出来的时候，戏往左让
-        let view = self.vw - (self.side / self.k) as i32;
-        let tall = high - FLOOR;
+        let view = self.room.0;
+        let tall = self.room.1;
         let home = (cam(px, mw, view), cam(py, mh, tall));
         // 说话的人在画面外头，镜头朝他挪一点，玩家还留在画面里；玩家一走就回来
         let here = |n: &str| self.men.get(n).filter(|m| m.place == place && w.pos_of(n).is_some());
@@ -1148,8 +1152,8 @@ impl Show {
                 heads[j].2 = high - row as f32 * 6.0;
             }
         }
-        // 先摆刚说的，再摆早一点的；早的要是跟新的压上了就收掉，记录里翻得到
-        let k = self.k;
+        // 先摆刚说的，再摆早一点的；早的要是跟新的压上了就收掉
+        let k = self.z;
         let mut talks: Vec<(f32, usize, String, String)> = vec![];
         for (i, (n, ..)) in heads.iter().enumerate() {
             let talk = self.said.get(n).filter(|s| t < s.till);
@@ -1170,7 +1174,7 @@ impl Show {
         talks.sort_by(|a, b| b.0.total_cmp(&a.0));
         let boss = self.said.get("导演").filter(|s| t < s.till || w.stopped.is_some()).map(|s| {
             let (bw, bh) = bubble("", &s.text);
-            let (l, b) = ((self.dir.0 as f32 - 14.0) * k, (self.dir.1 as f32 - 27.0) * k);
+            let (l, b) = ((self.dir.0 as f32 - 14.0) * self.k, (self.dir.1 as f32 - 27.0) * self.k);
             (s.born, [l, b - bh, l + bw, b])
         });
         self.yield_ = false;
@@ -1184,7 +1188,7 @@ impl Show {
             let up = (head - 4.0 - cy) * k - bh >= 8.0;
             let low = if up { (head - 4.0 - cy) * k } else { (foot - cy) * k + 8.0 + bh };
             // 人在画面外头，话也留在画面里
-            let floor = ((high - FLOOR) as f32 * k - 4.0).max(bh + 8.0);
+            let floor = ((high - FLOOR) as f32 * self.k - 4.0).max(bh + 8.0);
             let out = low > floor || low < bh + 8.0;
             let low = low.clamp(bh + 8.0, floor);
             let at = [mid - bw / 2.0, low - bh, mid + bw / 2.0, low];
@@ -1232,7 +1236,7 @@ impl Show {
         }
         self.floats.retain(|f| t - f.3 < 1.8);
         for (at, text, col, born) in &self.floats {
-            let (x, y) = self.men.get(at).map_or((self.vw as f32 / 2.0, high as f32 / 2.0), |m| {
+            let (x, y) = self.men.get(at).map_or((self.room.0 as f32 / 2.0, tall as f32 / 2.0), |m| {
                 (m.x * 16.0 + 8.0 + w.shift(at)[0] as f32 - cx, m.y * 16.0 + 12.0 - 24.0 * w.big(at) as f32 - cy)
             });
             self.labels.push(Label {
@@ -1251,24 +1255,24 @@ impl Show {
             top.push(Pic { tint: *col, ..pic("·花", 0, x + vx * a, y + vy * a + 40.0 * a * a) });
         }
         self.pics.append(&mut top);
-        self.magic(w, high, dt);
+        self.magic(w, dt);
         self.said.retain(|n, s| t < s.till + 1.0 || (n == "导演" && w.stopped.is_some()));
     }
 
     /// 特效：放一下的、一直挂着的，都画在一张跟地图对齐的画布上
-    fn magic(&mut self, w: &World, high: i32, dt: f32) {
+    fn magic(&mut self, w: &World, dt: f32) {
         if self.casts.is_empty() && w.aura.is_empty() && self.charge.is_none() {
             return;
         }
         let (ox, oy) = (self.cam.0.floor() as i32, self.cam.1.floor() as i32);
-        let mut c = Canvas::new(self.vw + 2, high - FLOOR + 2);
+        let mut c = Canvas::new(self.room.0 + 2, self.room.1 + 2);
         let art = |n: &str| w.art.get(n).filter(|a| a.layout.is_none()).map(|a| soapera::tools::paint(w, a, 0));
         // 脚底正中，和有多高；拿在手里的算在那个人身上
         let place = w.place_of(&self.me);
         let foot = |n: &str| {
             // 整个场面，或者地图上有名字的一处
             if n == place {
-                return Some((((self.vw / 2) as f32, (high - FLOOR) as f32 * 0.7), 24.0, false, 0));
+                return Some((((self.room.0 / 2) as f32, self.room.1 as f32 * 0.7), 24.0, false, 0));
             }
             if let Some(q) = w.layout(&place).filter(|_| !w.things.contains_key(n)).and_then(|l| l.spots.get(n)) {
                 return Some((((q[0] * 16 + 8 - ox) as f32, (q[1] * 16 + 15 - oy) as f32), 16.0, false, 0));
@@ -1321,7 +1325,7 @@ impl Show {
                 art: &art,
                 left: flip,
                 up,
-                view: [(self.vw + 2) as f32, (high - FLOOR + 2) as f32, ox as f32, oy as f32],
+                view: [(self.room.0 + 2) as f32, (self.room.1 + 2) as f32, ox as f32, oy as f32],
             };
             magic::draw(layers, t, around, &sc, &mut c);
             if around.is_none() {
@@ -1351,6 +1355,16 @@ impl Show {
                             self.play.push(f);
                         }
                     }
+                }
+            }
+        }
+        // 拉远了两边会空出来，特效别画到地图外头去
+        if let Some(l) = w.layout(&place) {
+            let (mw, mh) = (l.rows[0].chars().count() as i32 * 16, l.rows.len() as i32 * 16);
+            for (i, p) in c.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (i as i32 % c.w + ox, i as i32 / c.w + oy);
+                if x < 0 || y < 0 || x >= mw || y >= mh {
+                    p[3] = 0;
                 }
             }
         }
@@ -1385,26 +1399,6 @@ impl Show {
             name: String::new(),
         });
     }
-}
-/// 账本上的一条，该不该写进对话记录
-fn past(l: &soapera::world::Line) -> Option<Past> {
-    if l.secret {
-        return None;
-    }
-    let (who, kind, text) = match l.kind.as_str() {
-        "说" => (l.who.as_str(), "说", l.text.as_str()),
-        "想做" => (l.who.as_str(), "做", l.text.as_str()),
-        "戏外" => ("你", "说", l.text.as_str()),
-        "导演" | "旁白" => ("导演", "导演", l.text.as_str()),
-        "画面" => ("", "幕", l.text.strip_prefix("拉幕")?.trim()),
-        _ => return None,
-    };
-    Some(Past {
-        who: who.into(),
-        to: if l.kind == "导演" { String::new() } else { l.to.clone() },
-        text: text.into(),
-        kind,
-    })
 }
 const WHITE: [u8; 3] = [255; 3];
 /// 这张画多宽多高

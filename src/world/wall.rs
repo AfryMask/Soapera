@@ -116,6 +116,43 @@ impl Layout {
         }
     }
 }
+/// 城墙正面几行。玩家一屏只看得见十来行，再高就把城头挤到画面外了
+const HIGH: usize = 3;
+impl Layout {
+    /// 一整排的城墙砌高了就削到三行，门洞削到两行；地名、大件跟着往上挪。报出削掉了哪几行，每一行都按削之前那一刻数
+    pub fn trim(&mut self) -> Vec<i32> {
+        let mut cut = vec![];
+        loop {
+            let holes = self.holes();
+            let hole = |x: i32, y: i32| {
+                holes.iter().any(|o| (0..o[2]).contains(&(x - o[0])) && (0..o[3]).contains(&(y - o[1])))
+            };
+            let wide = self.rows.first().map_or(0, |r| r.chars().count()) as i32;
+            let full = |y: i32| {
+                (0..wide).all(|x| self.face(x, y) || hole(x, y))
+                    && self.tile([0, y]).is_some_and(|t| t.1.edge == "城墙")
+            };
+            let (h, mut y, mut at) = (self.rows.len() as i32, 0, None);
+            while y < h && at.is_none() {
+                let n = (y..h).take_while(|&j| full(j)).count();
+                if n > HIGH {
+                    // 门洞上头留一行，多的先削；还高就削门洞
+                    let bare = (y..y + n as i32).take_while(|&j| (0..wide).all(|x| !hole(x, j))).count();
+                    at = Some(if bare > 1 { y } else { y + bare as i32 });
+                }
+                y += n.max(1) as i32;
+            }
+            let Some(y) = at else { return cut };
+            self.rows.remove(y as usize);
+            self.spots.values_mut().filter(|p| p[1] >= y).for_each(|p| p[1] -= 1);
+            for b in self.big.values_mut() {
+                let tall = b.size[1];
+                b.at.iter_mut().filter(|a| a[1] + tall > y).for_each(|a| a[1] = (a[1] - 1).max(0));
+            }
+            cut.push(y);
+        }
+    }
+}
 impl World {
     /// 门窗嵌进墙上的洞：画得大了小了按洞口拉齐，拱门把两个肩膀裁掉
     pub(super) fn hang(&mut self, n: &str) {

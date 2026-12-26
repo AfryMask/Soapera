@@ -396,6 +396,7 @@ pub(super) fn draw(w: &mut World, a: &Value) -> Out {
                 _ => drop(l.spots.insert(k.clone(), q)),
             }
         }
+        l.trim();
         // 站得住的地方要连成一片，不然走不过去
         let ok = |x: i32, y: i32| !l.solid([x, y]);
         if let Some(&from) = l.spots.values().next() {
