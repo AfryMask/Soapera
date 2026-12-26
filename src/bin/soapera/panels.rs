@@ -194,7 +194,7 @@ pub(super) fn guide(
     if n.bottom != b {
         n.bottom = b;
     }
-    let Some(enter) = g.art.get("·回车").map(|a| a[0].0.clone()) else { return };
+    let Some(enter) = g.art.get("·回车").map(|a| a[0].img.clone()) else { return };
     if g.caps == caps {
         return;
     }

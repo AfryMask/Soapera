@@ -2,10 +2,12 @@
 mod direct;
 mod draw;
 mod paint;
+mod relief;
 mod schema;
 mod wall;
 
 pub use paint::{paint, person, png};
+pub use relief::Relief;
 pub use schema::list;
 use {direct::direct, draw::draw};
 

@@ -559,6 +559,59 @@ fn layer(li: u32, l: &Value, t: f32, around: Option<f32>, sc: &Scene, c: &mut Ca
         }
     }
 }
+/// 这一刻哪儿在发光，照亮旁边的人和地：立在哪一点、离地多高、什么颜色、多亮
+pub fn lights(layers: &Value, t: f32, around: Option<f32>, sc: &Scene) -> Vec<((f32, f32), f32, C, f32)> {
+    let mut out: Vec<((f32, f32), f32, C, f32)> = vec![];
+    for l in layers.as_array().into_iter().flatten() {
+        let kind = l["type"].as_str().unwrap_or("");
+        let fiery = kind == "粒子" && ["火", "圆", "星"].contains(&l["shape"].as_str().unwrap_or(""));
+        let power = match kind {
+            "闪电" | "光柱" => 1.6,
+            "飞弹" => 1.0,
+            "光晕" => 0.9,
+            _ if fiery => 0.7,
+            _ => continue,
+        };
+        // 取最鲜亮的那个颜色；黑的、灰的不算光
+        let top = |c: &C| *c.iter().max().unwrap() as i32;
+        let vivid =
+            |c: &C| (top(c) - *c.iter().min().unwrap() as i32).min(160) + c.iter().map(|v| *v as i32).sum::<i32>() / 6;
+        let Some(col) = colours(l).into_iter().filter(|c| top(c) > 170).max_by_key(vivid) else { continue };
+        let at = l["at"].as_str().unwrap_or(if kind == "飞弹" { "路上" } else { "身上" });
+        if at == "满场" {
+            continue;
+        }
+        let span = num(l, "secs", around.unwrap_or(0.6)).max(0.05);
+        let mut a = t - num(l, "from", 0.0);
+        if around.is_some() && a >= 0.0 {
+            a %= span;
+        }
+        if a < 0.0 || a > span {
+            continue;
+        }
+        let u = a / span;
+        // 不循环的头尾淡一淡，火光一闪一闪
+        let fade = if around.is_some() { 1.0 } else { (u * 8.0).min((1.0 - u) * 4.0).clamp(0.0, 1.0) };
+        let shake = 0.92 + 0.08 * (t * 9.0).sin() * (t * 5.3).cos();
+        let (p, up) = match if kind == "飞弹" && at == "身上" { "路上" } else { at } {
+            "目标" | "地冒" => (sc.to, sc.to_tall * 0.5),
+            "路上" => (
+                (sc.from.0 + (sc.to.0 - sc.from.0) * u, sc.from.1 + (sc.to.1 - sc.from.1) * u),
+                sc.tall * 0.5 + (sc.to_tall - sc.tall) * 0.5 * u,
+            ),
+            "天降" => (sc.to, 8.0 + 120.0 * (1.0 - u)),
+            _ => (sc.from, sc.tall * 0.6),
+        };
+        let one = (p, up, col, power * fade * shake);
+        // 同一处叠了好几层的，只留最亮的
+        match out.iter_mut().find(|o| (o.0.0 - p.0).abs() + (o.0.1 - p.1).abs() < 8.0) {
+            Some(o) if o.3 >= one.3 => {}
+            Some(o) => *o = one,
+            None => out.push(one),
+        }
+    }
+    out
+}
 /// 从头到尾要几秒
 pub fn length(layers: &Value) -> f32 {
     layers

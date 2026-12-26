@@ -8,14 +8,14 @@
 |---|---|
 | `src/world/` | 账本：东西、演员、地图。`space.rs` 管占地方、走路、对齐，`hands.rs` 管手里拿的 |
 | `src/stage/` | 排班：谁什么时候被叫醒。`crew.rs` 是编剧、道具组、配音组、特效组，`hints.rs` 是派活时替导演多交代的话 |
-| `src/tools/` | 各个 agent 能用的 tools。`schema.rs` 是给模型看的说明，`direct.rs` 是导演的，`draw.rs` 是道具组的，`paint.rs` 把画拼成图 |
+| `src/tools/` | 各个 agent 能用的 tools。`schema.rs` 是给模型看的说明，`direct.rs` 是导演的，`draw.rs` 是道具组的，`paint.rs` 把画拼成图，`relief.rs` 从图里算出哪儿高哪儿低、哪儿有灯 |
 | `src/agents.rs` | 起 `claude`、`codex` 命令行，收发消息 |
 | `src/mcp.rs` | 本机接口，agent 从这里用 tools。每个 agent 一把钥匙 |
 | `src/letters.rs` | 旗号、匾额上的字，用真字体写 |
 | `src/art.rs`、`src/magic.rs` | 自带的画（幕布、舞台、导演）；特效怎么动 |
 | `src/sound.rs`、`scripts/voice.py` | 配音、曲子、音效。引擎派活，python 干活 |
 | `src/saves.rs`、`src/paths.rs` | 存档；东西存在哪儿 |
-| `src/bin/soapera/` | 窗口。`look.rs` 算这一帧该摆什么，`screen.rs` 搬上屏幕，`film.rs` 录像 |
+| `src/bin/soapera/` | 窗口。`look.rs` 算这一帧该摆什么，`lens.rs` 是镜头（地图上一点落在屏幕哪儿），`diorama.rs` 把地图搭成立体的台、打光、摆纸片，`screen.rs` 把舞台和字搬上屏幕，`film.rs` 录像 |
 | `src/bin/text.rs` | 不开窗口，用文字跑一出戏 |
 | `prompts/` | 各个 agent 的说明书 |
 

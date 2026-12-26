@@ -1,7 +1,9 @@
 //! 窗口：上面是戏，底下是舞台，导演站在舞台左边，输入框在舞台中间。屏幕上别的一概没有，要摆什么由导演定。
 mod audio;
+mod diorama;
 mod film;
 mod input;
+mod lens;
 mod look;
 mod panels;
 mod screen;
@@ -62,15 +64,16 @@ enum Act {
 struct Hit(Act);
 #[derive(Component)]
 struct Screen;
-/// 地图和人都挂在它底下，镜头一动只挪它
+/// 站在舞台上的演员，第几个
 #[derive(Component)]
-struct Ground;
-/// 一张画。true 是站在舞台上的演员
-#[derive(Component)]
-struct Pict(bool, usize);
-/// 特效那张画布
-#[derive(Component)]
-struct Glow;
+struct Pict(usize);
+/// 一张画好的图：给舞台用的，和给台上的立体纸片用的点
+struct Skin {
+    img: Handle<Image>,
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
 #[derive(Component)]
 struct Slot(usize);
 /// 气泡里的字；true 是第一行的名字
@@ -113,14 +116,13 @@ struct Game {
     /// 右下角的按键图
     caps: Vec<(String, String)>,
     icons: HashMap<(String, u32), Handle<Image>>,
-    /// 画好的图：哪张、第几帧，多宽多高
-    art: HashMap<String, Vec<(Handle<Image>, f32, f32)>>,
+    /// 画好的图：哪张、第几帧
+    art: HashMap<String, Vec<Skin>>,
     rev: Option<u32>,
     held: ([i32; 2], f64),
     /// 幕拉开多久了，开头一小会儿提示按键
     since: f32,
     picture: Handle<Image>,
-    glow: Handle<Image>,
     face: Handle<Font>,
     live: bool,
 }
@@ -164,7 +166,7 @@ fn main() {
                 UpdateMode::reactive_low_power(Duration::from_millis(33))
             },
         })
-        .add_systems(Startup, setup)
+        .add_systems(Startup, (setup, diorama::setup))
         .add_systems(
             Update,
             (
@@ -173,6 +175,8 @@ fn main() {
                 input::zoom,
                 input::logic,
                 screen::picture,
+                diorama::build,
+                diorama::stage,
                 screen::words,
                 panels::panels,
                 panels::guide,
@@ -210,7 +214,7 @@ fn setup(
     live: Res<Live>,
     win: Single<&Window>,
 ) {
-    let mut eye = commands.spawn(Camera2d);
+    let mut eye = commands.spawn((Camera2d, IsDefaultUiCamera));
     if hide() {
         let (w, h) = (win.physical_width(), win.physical_height());
         let film = images.add(Image::new_target_texture(w, h, TextureFormat::Rgba8UnormSrgb, None));
@@ -218,13 +222,12 @@ fn setup(
             handle: film,
             scale_factor: win.scale_factor(),
         });
-        eye.insert((film.clone(), IsDefaultUiCamera));
+        eye.insert(film.clone());
         commands.insert_resource(Film(film));
     }
     commands.insert_resource(film::Booth::new());
     let face: Handle<Font> = server.load("fusion-pixel-12px.ttf");
     let picture = images.add(blank(4, 4));
-    let glow = images.add(blank(4, 4));
     let font = |s: f32| TextFont { font: face.clone().into(), font_size: FontSize::Px(s), ..default() };
     let abs = || Node { position_type: PositionType::Absolute, ..default() };
     commands.spawn((
@@ -233,45 +236,13 @@ fn setup(
         Screen,
         GlobalZIndex(5),
     ));
-    commands
-        .spawn((
-            Node {
-                left: px(0),
-                top: px(0),
-                width: percent(100),
-                height: percent(100),
-                overflow: Overflow::clip(),
-                ..abs()
-            },
-            GlobalZIndex(1),
-        ))
-        .with_children(|p| {
-            p.spawn((Node { width: px(0), height: px(0), ..abs() }, Ground)).with_children(|p| {
-                p.spawn((
-                    abs(),
-                    ImageNode { image: glow.clone(), image_mode: NodeImageMode::Stretch, ..default() },
-                    ZIndex(300),
-                    Visibility::Hidden,
-                    Glow,
-                ));
-                for i in 0..200 {
-                    p.spawn((
-                        abs(),
-                        ImageNode { image_mode: NodeImageMode::Stretch, ..default() },
-                        ZIndex(i),
-                        Visibility::Hidden,
-                        Pict(false, i as usize),
-                    ));
-                }
-            });
-        });
     for i in 0..40 {
         commands.spawn((
             abs(),
             ImageNode { image_mode: NodeImageMode::Stretch, ..default() },
             GlobalZIndex(6),
             Visibility::Hidden,
-            Pict(true, i),
+            Pict(i),
         ));
     }
     for i in 0..60 {
@@ -477,7 +448,6 @@ fn setup(
         held: ([0, 0], 0.0),
         since: 0.0,
         picture,
-        glow,
         face,
         live: live.0,
     });

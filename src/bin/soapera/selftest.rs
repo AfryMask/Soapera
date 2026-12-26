@@ -49,7 +49,14 @@ pub(super) fn shots(
         && std::env::var("FRAMES").is_ok()
         && let Some(l) = g.show.labels.iter().find(|l| l.color == Some(HUES[0].0))
     {
-        println!("帧 {:.1} {:.3} {:.3} {:.3} {:.3}", time.delta_secs() * 1000.0, l.x, l.y, g.show.cam.0, g.show.cam.1);
+        println!(
+            "帧 {:.1} {:.3} {:.3} {:.3} {:.3}",
+            time.delta_secs() * 1000.0,
+            l.x,
+            l.y,
+            g.show.lens.mid.0,
+            g.show.lens.mid.1
+        );
     }
     let mut tap = |code, key| {
         let text = if let Key::Character(c) = &key { Some(c.clone()) } else { None };

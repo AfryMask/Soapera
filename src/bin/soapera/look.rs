@@ -1,11 +1,16 @@
 //! 照账本算出每样东西该画在哪：地图和人交给显卡平滑地移，幕布和舞台画在自己的画布上，再加上要写的字摆在哪。
+use super::lens::Lens;
 use soapera::{
     art::{CREW, Canvas, DWARF, FLOOR, Kit, TALL, curtain, floor},
     magic,
     sound::{Clip, DIRECTOR, Sound},
+    tools::Relief,
     world::{Fx, World},
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Side {
@@ -26,10 +31,20 @@ pub struct Pic {
     pub frame: usize,
     pub x: f32,
     pub y: f32,
+    /// 立在地图的哪一行上：离镜头多远看它
+    pub base: f32,
     pub flip: bool,
     pub tint: [u8; 3],
     /// 绕着正中转多少度，顺着钟走
     pub spin: f32,
+}
+/// 台上一处亮光，照着旁边的人和地
+pub struct Light {
+    pub x: f32,
+    pub base: f32,
+    pub up: f32,
+    pub color: [u8; 3],
+    pub power: f32,
 }
 pub struct Label {
     pub x: f32,
@@ -179,6 +194,14 @@ pub struct Show {
     was: String,
     /// 戏的那块画面在地图上有多宽多高
     room: (i32, i32),
+    /// 立起来的地图：哪一张、账本第几版、换过几回
+    pub relief: Option<(String, u32, Arc<Relief>)>,
+    pub stamp: u32,
+    /// 从哪儿往下看
+    pub lens: Lens,
+    /// 对焦对在哪一行
+    pub sharp: f32,
+    pub lights: Vec<Light>,
     /// 台面有多宽
     pub vw: i32,
     /// 幕拉开多少
@@ -197,13 +220,11 @@ pub struct Show {
     pub pics: Vec<Pic>,
     /// 舞台上站的演员，叠在画布上面
     pub cast: Vec<Pic>,
-    /// 镜头左上角在地图的哪儿
-    pub cam: (f32, f32),
     /// 镜头带着谁，为他挪开了多少
     focus: Option<String>,
     pan: (f32, f32),
-    /// 特效画在这张上，左上角在地图的哪儿
-    pub glow: Option<(Canvas, i32, i32)>,
+    /// 特效画在这张上，跟戏的画面一样大，贴在镜头前头
+    pub glow: Option<Canvas>,
     /// 正在放的特效：哪种、谁放的、打向谁、放了几秒
     casts: Vec<(String, String, String, f32)>,
     /// 招还在现场做，谁先聚着气
@@ -384,6 +405,7 @@ impl Show {
         self.labels.clear();
         self.pics.clear();
         self.cast.clear();
+        self.lights.clear();
         self.glow = None;
         if self.open > 0.0 {
             self.scene(w, c.h, dt, &busy.1);
@@ -404,8 +426,8 @@ impl Show {
         self.shake = (self.shake - dt).max(0.0);
         if self.shake > 0.0 {
             let a = (self.shake * 7.0).min(4.0);
-            self.cam.0 += (t * 61.0).sin() * a;
-            self.cam.1 += (t * 47.0).cos() * a * 0.7;
+            self.lens.mid.0 += (t * 61.0).sin() * a;
+            self.lens.mid.1 += (t * 47.0).cos() * a * 0.7;
         }
         self.lively = moving
             || self.zooming
@@ -856,6 +878,7 @@ impl Show {
                 frame: 0,
                 x: x - sw / 2.0,
                 y: y as f32 - sh,
+                base: y as f32,
                 flip: dx > 0.01,
                 tint: WHITE,
                 spin: 0.0,
@@ -885,6 +908,19 @@ impl Show {
         let Some(l) = w.layout(&place) else { return };
         let (mw, mh) = (l.rows[0].chars().count() as i32 * 16, l.rows.len() as i32 * 16);
         let t = self.t;
+        // 换了地图、改了画，把地图重新立一遍；看着没变的就不折腾显卡
+        if self.relief.as_ref().is_none_or(|r| (r.0.as_str(), r.1) != (place.as_str(), w.rev)) {
+            let Some(new) = Relief::new(w, &w.art[&place]) else { return };
+            let same = |o: &Relief| o.px == new.px && o.cols == new.cols && o.cards.len() == new.cards.len();
+            match &mut self.relief {
+                Some(r) if r.0 == place && same(&r.2) => r.1 = w.rev,
+                r => {
+                    *r = Some((place.clone(), w.rev, Arc::new(new)));
+                    self.stamp += 1;
+                }
+            }
+        }
+        let relief = self.relief.as_ref().unwrap().2.clone();
         // 一开始尽量让整张地图的高都看得见，最多比平常小四分之一；玩家滚了滚轮就听他的，
         // 最远看到整张地图，最近放大一倍。停下来的时候每个像素都是整数个真实的点
         let (wide, deep) = (self.vw as f32 * self.k, (high - FLOOR) as f32 * self.k);
@@ -1060,7 +1096,7 @@ impl Show {
             w.present(&place).into_iter().map(|n| (w.under(&n), n)).filter(|(u, _)| !u.is_empty()).collect();
         up.sort_by_key(|(u, _)| u.len());
         // 谁叠在谁前面
-        let mut deep: HashMap<String, f32> = HashMap::new();
+        let mut stack: HashMap<String, f32> = HashMap::new();
         for (u, n) in &up {
             let Some((x, y, flip, face)) =
                 self.men.get(&u[0]).filter(|b| b.place == place).map(|b| (b.x, b.y, b.flip, b.face))
@@ -1078,8 +1114,8 @@ impl Show {
             let [sx, sy] = w.shift(&u[0]).map(|v| v as f32 / 16.0);
             let (x, y) = (x + sx, y + sy);
             let (tx, ty) = (x + if flip { -dx } else { dx } as f32 / 16.0, y - dy as f32 / 16.0);
-            let d = deep.get(&u[0]).copied().unwrap_or(0.0);
-            deep.insert(n.clone(), d + dy as f32 / 16.0 + if front { 0.01 } else { -0.01 });
+            let d = stack.get(&u[0]).copied().unwrap_or(0.0);
+            stack.insert(n.clone(), d + dy as f32 / 16.0 + if front { 0.01 } else { -0.01 });
             let m = self.men.entry(n.clone()).or_insert_with(|| Walker {
                 wait: 0.0,
                 man: false,
@@ -1207,16 +1243,18 @@ impl Show {
         // 镜头跟着玩家，地图小就居中
         let (px, py) =
             self.men.get(&self.me).map_or((mw as f32 / 2.0, mh as f32 / 2.0), |m| (m.x * 16.0 + 8.0, m.y * 16.0 + 4.0));
-        let cam = |p: f32, map: i32, view: i32| {
-            if map <= view {
-                (map - view) as f32 / 2.0
-            } else {
-                (p - view as f32 / 2.0).clamp(0.0, (map - view) as f32)
-            }
-        };
         let view = self.room.0;
         let tall = self.room.1;
-        let home = (cam(px, mw, view), cam(py, mh, tall));
+        let mut lens = Lens::new((px, py), (wide / self.z, deep / self.z));
+        // 斜着看，远处看得多、近处看得少：地图的上下边刚好贴着画面的上下边
+        let (over, under) = lens.reach(relief.brow());
+        let (lo, hi) = (over, mh as f32 - under);
+        let hold = |p: f32, lo: f32, hi: f32| if lo >= hi { (lo + hi) / 2.0 } else { p.clamp(lo, hi) };
+        lens.mid.1 = hold(py, lo, hi);
+        let half = lens.side();
+        let (left, right) = (half, mw as f32 - half);
+        lens.mid.0 = hold(px, left, right);
+        let home = lens.mid;
         // 说话的人在画面外头，镜头朝他挪一点，玩家还留在画面里；玩家一走就回来
         let here = |n: &str| self.men.get(n).filter(|m| m.place == place && w.pos_of(n).is_some());
         if let Some((n, _)) = self
@@ -1229,16 +1267,19 @@ impl Show {
         }
         let still = self.men.get(&self.me).is_none_or(|m| m.path.is_empty());
         let to = self.focus.as_deref().filter(|_| still).and_then(here).map_or((0.0, 0.0), |m| {
-            let pan = |home: f32, me: f32, from: f32, to: f32, map: i32, view: i32| {
-                let (map, view) = (map as f32, view as f32);
-                if map <= view {
+            // 这一边看得见 near 到 far，要连 from、to 也看见
+            let pan = |home: f32, me: f32, from: f32, to: f32, reach: (f32, f32), lo: f32, hi: f32| {
+                if lo >= hi {
                     return 0.0;
                 }
-                let at = home + (from - home).min(0.0) + (to - home - view).max(0.0);
-                at.clamp(me + 24.0 - view, me - 40.0).clamp(0.0, map - view) - home
+                let at = home + (from - home + reach.0).min(0.0) + (to - home - reach.1).max(0.0);
+                at.clamp(me + 24.0 - reach.1, me - 40.0 + reach.0).clamp(lo, hi) - home
             };
             let (x, y) = (m.x * 16.0 + 8.0, m.y * 16.0 + 16.0);
-            (pan(home.0, px, x - 40.0, x + 40.0, mw, view), pan(home.1, py, y - 56.0, y + 8.0, mh, tall))
+            (
+                pan(home.0, px, x - 40.0, x + 40.0, (half, half), left, right),
+                pan(home.1, py, y - 56.0, y + 8.0, (over, under), lo, hi),
+            )
         });
         if !still {
             self.focus = None;
@@ -1246,18 +1287,21 @@ impl Show {
         let ease = 1.0 - (-dt * 4.0).exp();
         self.pan.0 += (to.0 - self.pan.0) * ease;
         self.pan.1 += (to.1 - self.pan.1) * ease;
-        self.cam = (home.0 + self.pan.0, home.1 + self.pan.1);
-        let (cx, cy) = self.cam;
-        let pic = |key: &str, frame: usize, x: f32, y: f32| Pic {
+        lens.mid = (home.0 + self.pan.0, home.1 + self.pan.1);
+        self.lens = lens;
+        // 对焦在画面正中，人走动时哪儿清楚哪儿虚都不变
+        self.sharp = lens.mid.1;
+        let see = |x: f32, y: f32, base: f32| lens.see(&relief, x, y, base);
+        let pic = |key: &str, frame: usize, x: f32, y: f32, base: f32| Pic {
             key: key.into(),
             frame,
             x,
             y,
+            base,
             flip: false,
             tint: WHITE,
             spin: 0.0,
         };
-        self.pics.push(pic(&place, 0, 0.0, 0.0));
         let mut all: Vec<(f32, String)> = w
             .present(&place)
             .into_iter()
@@ -1268,7 +1312,7 @@ impl Show {
             })
             .map(|n| {
                 (
-                    self.men[&n].y + deep.get(&n).copied().unwrap_or(0.0) - if w.things[&n].down { 0.3 } else { 0.0 }
+                    self.men[&n].y + stack.get(&n).copied().unwrap_or(0.0) - if w.things[&n].down { 0.3 } else { 0.0 }
                         + if w.things[&n].over && w.things[&n].front == Some(false) {
                             -0.01
                         } else if w.things[&n].actor.is_some()
@@ -1285,18 +1329,25 @@ impl Show {
             .collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0));
         let near = w.beside(&self.me);
-        let mut top = vec![];
-        // 谁站在哪儿：脚底正中、头顶，都是屏幕上的点
+        // 谁站在哪儿：脚底正中、头顶，都是画面上的点
         let mut heads: Vec<(String, f32, f32, f32)> = vec![];
         for (_, n) in all {
             let m = &self.men[&n];
             // 脚底正中
             let [sx, sy] = w.shift(&n).map(|v| v as f32);
             let (mut x, mut y) = (m.x * 16.0 + 8.0 + sx, m.y * 16.0 + 15.0 + sy);
+            // 在人身上的、骑着的，跟底下那个站在同一处
+            let root = w.under(&n).pop().unwrap_or(n.clone());
+            let base = self
+                .men
+                .get(&root)
+                .filter(|_| root != n && m.goal[0] < 0 && m.path.is_empty())
+                .map_or(y, |r| r.y * 16.0 + 15.0 + w.shift(&root)[1] as f32);
             let (man, held) = (w.things[&n].actor.is_some(), !w.things[&n].holder.is_empty());
             if w.inner(&n) && m.path.is_empty() {
                 // 在里面，看不见，声音还从那儿出来
-                heads.push((n, x, y - 14.0, y));
+                let (p, q) = (see(x, y - 14.0, base), see(x, y, base));
+                heads.push((n, q.0, p.1, q.1));
                 continue;
             }
             if w.things[&n].over && m.path.is_empty() {
@@ -1304,7 +1355,6 @@ impl Show {
                 (x, y) = (x + if m.flip { -dx } else { dx } as f32, y - dy as f32);
             }
             // 跑起来一颠一颠的，骑着的人跟着颠，脚后头扬土
-            let root = w.under(&n).pop().unwrap_or(n.clone());
             let ride = w.things[&n].ride > 0.0;
             let runs = w.things[&root].ride > 0.0 && self.men.get(&root).is_some_and(|r| t - r.ran < 0.12);
             if runs {
@@ -1340,7 +1390,7 @@ impl Show {
                 if man && m.fall < 0.5 && !w.things[&n].over && (!held || !m.path.is_empty()) {
                     let k = w.big(&n);
                     for i in 0..k * 2 - 1 {
-                        self.pics.push(pic("·影", 0, x - 7.0 * k as f32 + 7.0 * i as f32, y - 3.0));
+                        self.pics.push(pic("·影", 0, x - 7.0 * k as f32 + 7.0 * i as f32, y - 3.0, y));
                     }
                 }
                 // 正面、背影是另外两张；倒下去的时候都用侧面
@@ -1364,6 +1414,7 @@ impl Show {
                         },
                         x - sw / 2.0,
                         y - mid - sh / 2.0,
+                        base,
                     )
                 });
             }
@@ -1374,11 +1425,12 @@ impl Show {
                 let p = (t * 0.45 + (hash(&n) % 97) as f32 / 97.0).fract();
                 if p < 0.16 || bare {
                     let two = if bare { (t * 3.0) as i32 % 2 == 1 } else { (p / 0.055) as i32 == 1 };
-                    self.pics.push(pic(if two { "·闪2" } else { "·闪1" }, 0, x + 2.0, y - tall + 2.0));
+                    self.pics.push(pic(if two { "·闪2" } else { "·闪1" }, 0, x + 2.0, y - tall + 2.0, base));
                 }
             }
             if man || (near.contains(&n) && !mine && !under) {
-                heads.push((n, x, y - tall.max(10.0) + 1.0, y));
+                let (p, q) = (see(x, y - tall.max(10.0) + 1.0, base), see(x, y, base));
+                heads.push((n, q.0, p.1, q.1));
             }
         }
         // 叠在一起的几个人，名字从最高的头顶往上一行一行排，不写在别人脸上
@@ -1432,10 +1484,10 @@ impl Show {
             let (n, x, head, foot) = &heads[i];
             let (bw, bh) = bubble(&name, &text);
             let right = view as f32 * k;
-            let mid = ((x - cx) * k).clamp(bw / 2.0 + 8.0, (right - bw / 2.0 - 8.0).max(bw / 2.0 + 8.0));
+            let mid = (x * k).clamp(bw / 2.0 + 8.0, (right - bw / 2.0 - 8.0).max(bw / 2.0 + 8.0));
             // 头顶放不下就放脚底下
-            let up = (head - 4.0 - cy) * k - bh >= 8.0;
-            let low = if up { (head - 4.0 - cy) * k } else { (foot - cy) * k + 8.0 + bh };
+            let up = (head - 4.0) * k - bh >= 8.0;
+            let low = if up { (head - 4.0) * k } else { foot * k + 8.0 + bh };
             // 人在画面外头，话也留在画面里
             let floor = ((high - FLOOR) as f32 * self.k - 4.0).max(bh + 8.0);
             let out = low > floor || low < bh + 8.0;
@@ -1452,8 +1504,11 @@ impl Show {
             }
             full.push(at);
             speak.insert(i);
-            if up && !out {
-                top.push(pic("·尖", 0, x - 4.5, head - 4.0));
+            // 气泡的小尖画在字那一层，幕没全开就先不画
+            if up && !out && self.open >= 1.0 {
+                let r = k / self.k;
+                let at = (x * r - 4.5, (head - 4.0) * r);
+                self.cast.push(pic("·尖", 0, at.0, at.1, 0.0));
             }
             let n = n.clone();
             let color = Some(HUES[self.hue(&n)].1);
@@ -1468,9 +1523,9 @@ impl Show {
             if w.things[n].actor.is_some() && !w.art.contains_key(n) {
                 continue; // 还没画好的演员算没上场，不单挂个名字
             }
-            let (x, mut y) = (x - cx, head - 1.0 - cy);
+            let (x, mut y) = (*x, head - 1.0);
             // 人贴着画面上边，头顶没地方了，名字也留在画面里
-            if (foot - cy) * k > 12.0 {
+            if foot * k > 12.0 {
                 y = y.max(24.0 / k);
             }
             if y > tall as f32 {
@@ -1500,7 +1555,9 @@ impl Show {
         self.floats.retain(|f| t - f.3 < 1.8);
         for (at, text, col, born) in &self.floats {
             let (x, y) = self.men.get(at).map_or((self.room.0 as f32 / 2.0, tall as f32 / 2.0), |m| {
-                (m.x * 16.0 + 8.0 + w.shift(at)[0] as f32 - cx, m.y * 16.0 + 12.0 - 24.0 * w.big(at) as f32 - cy)
+                let base = m.y * 16.0 + 15.0;
+                let p = see(m.x * 16.0 + 8.0 + w.shift(at)[0] as f32, base - 3.0 - 24.0 * w.big(at) as f32, base);
+                (p.0, p.1)
             });
             self.labels.push(Label {
                 x,
@@ -1515,9 +1572,8 @@ impl Show {
         self.sparks.retain(|s| t - s.4 < 0.8);
         for (x, y, vx, vy, born, col) in &self.sparks {
             let a = t - born;
-            top.push(Pic { tint: *col, ..pic("·花", 0, x + vx * a, y + vy * a + 40.0 * a * a) });
+            self.pics.push(Pic { tint: *col, ..pic("·花", 0, x + vx * a, y + vy * a + 40.0 * a * a, y + 8.0) });
         }
-        self.pics.append(&mut top);
         self.magic(w, dt);
         self.said.retain(|n, s| t < s.till + 1.0 || (n == "导演" && w.stopped.is_some()));
     }
@@ -1527,32 +1583,32 @@ impl Show {
         if self.casts.is_empty() && w.aura.is_empty() && self.charge.is_none() {
             return;
         }
-        let (ox, oy) = (self.cam.0.floor() as i32, self.cam.1.floor() as i32);
+        let Some((_, _, relief)) = &self.relief else { return };
+        let (relief, lens) = (relief.clone(), self.lens);
         let mut c = Canvas::new(self.room.0 + 2, self.room.1 + 2);
         let art = |n: &str| w.art.get(n).filter(|a| a.layout.is_none()).map(|a| soapera::tools::paint(w, a, 0));
-        // 脚底正中，和有多高；拿在手里的算在那个人身上
+        // 在地图上的脚底正中，和有多高、朝哪边；拿在手里的算在那个人身上
         let place = w.place_of(&self.me);
         let foot = |n: &str| {
             // 整个场面，或者地图上有名字的一处
             if n == place {
-                return Some((((self.room.0 / 2) as f32, self.room.1 as f32 * 0.7), 24.0, false, 0));
+                return Some(((lens.mid.0, lens.mid.1 + self.room.1 as f32 * 0.2), 24.0, false, 0));
             }
             if let Some(q) = w.layout(&place).filter(|_| !w.things.contains_key(n)).and_then(|l| l.spots.get(n)) {
-                return Some((((q[0] * 16 + 8 - ox) as f32, (q[1] * 16 + 15 - oy) as f32), 16.0, false, 0));
+                return Some((((q[0] * 16 + 8) as f32, (q[1] * 16 + 15) as f32), 16.0, false, 0));
             }
             let mut n = n.to_string();
             while let Some(t) = w.things.get(&n).filter(|t| !t.holder.is_empty() && t.actor.is_none()) {
                 n = t.holder.clone();
             }
             self.men.get(&n).filter(|m| m.place == place).map(|m| {
-                (
-                    (m.x * 16.0 + 8.0 + w.shift(&n)[0] as f32 - ox as f32, m.y * 16.0 + 15.0 - oy as f32),
-                    size(w, &n).1,
-                    m.flip,
-                    m.face[1],
-                )
+                let (x, y) = (m.x * 16.0 + 8.0 + w.shift(&n)[0] as f32, m.y * 16.0 + 15.0);
+                ((x, y), size(w, &n).1, m.flip, m.face[1])
             })
         };
+        // 地图上的一处，落在画面的哪儿，近大远小几倍
+        let seen = |p: (f32, f32)| lens.see(&relief, p.0, p.1, p.1);
+        let mut lights = vec![];
         let mut hits = vec![];
         let mut one = |name: &str, at: &str, to: &str, t: f32, was: f32| {
             let made = w.magic.get(name).map(|m| (&m.0, m.1)).or(name.is_empty().then(|| (magic::gather(), Some(0.9))));
@@ -1577,18 +1633,23 @@ impl Show {
             let body = art(at)
                 .filter(|_| !w.things.get(at).is_some_and(|t| t.down))
                 .map(|(bw, bh, px)| if man { soapera::tools::person(w, &w.art[at], 0, way) } else { (bw, bh, px) });
+            let view = [(self.room.0 + 2) as f32, (self.room.1 + 2) as f32, lens.corner().0, lens.corner().1];
+            let flat = magic::Scene { from, to, tall, to_tall, body: None, art: &art, left: flip, up, view };
+            for (p, up, color, power) in magic::lights(layers, t, around, &flat) {
+                lights.push(Light { x: p.0, base: p.1, up, color, power });
+            }
+            // 光照着地图算，画照着画面算
+            let (p, q) = (seen(from), seen(to));
+            let body = body.map(|b| zoomed(b, p.2));
             let sc = magic::Scene {
-                from,
-                to,
-                tall,
-                to_tall,
+                from: (p.0, p.1),
+                to: (q.0, q.1),
+                tall: tall * p.2,
+                to_tall: to_tall * q.2,
                 body: body.as_ref().map(|(bw, bh, px)| {
-                    (from.0 - *bw as f32 / 2.0, from.1 - *bh as f32, *bw, px.as_slice(), man && up == 0 && !flip)
+                    (p.0 - *bw as f32 / 2.0, p.1 - *bh as f32, *bw, px.as_slice(), man && up == 0 && !flip)
                 }),
-                art: &art,
-                left: flip,
-                up,
-                view: [(self.room.0 + 2) as f32, (self.room.1 + 2) as f32, ox as f32, oy as f32],
+                ..flat
             };
             magic::draw(layers, t, around, &sc, &mut c);
             if around.is_none() {
@@ -1618,17 +1679,8 @@ impl Show {
                 }
             }
         }
-        // 拉远了两边会空出来，特效别画到地图外头去
-        if let Some(l) = w.layout(&place) {
-            let (mw, mh) = (l.rows[0].chars().count() as i32 * 16, l.rows.len() as i32 * 16);
-            for (i, p) in c.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (x, y) = (i as i32 % c.w + ox, i as i32 / c.w + oy);
-                if x < 0 || y < 0 || x >= mw || y >= mh {
-                    p[3] = 0;
-                }
-            }
-        }
-        self.glow = Some((c, ox, oy));
+        self.lights = lights;
+        self.glow = Some(c);
     }
 
     /// 脚底下的名字占多高
@@ -1700,6 +1752,16 @@ impl Show {
     }
 }
 const WHITE: [u8; 3] = [255; 3];
+/// 描边、染色要跟台上的人一样大，近大远小也跟着变
+fn zoomed((w, h, px): (usize, usize, Vec<u8>), k: f32) -> (usize, usize, Vec<u8>) {
+    let (nw, nh) = ((w as f32 * k).round().max(1.0) as usize, (h as f32 * k).round().max(1.0) as usize);
+    if (nw, nh) == (w, h) {
+        return (w, h, px);
+    }
+    let at = |x: usize, y: usize| ((y * h / nh) * w + x * w / nw) * 4;
+    let new = (0..nh * nw).flat_map(|i| px[at(i % nw, i / nw)..][..4].to_vec()).collect();
+    (nw, nh, new)
+}
 /// 这张画多宽多高
 fn size(w: &World, n: &str) -> (f32, f32) {
     w.art.get(n).and_then(|a| a.frames.first()).map_or((16.0, 16.0), |f| (f[0].chars().count() as f32, f.len() as f32))

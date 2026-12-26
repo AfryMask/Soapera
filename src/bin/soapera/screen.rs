@@ -7,10 +7,8 @@ pub(super) fn picture(
     win: Single<&Window>,
     mut images: ResMut<Assets<Image>>,
     mut pace: ResMut<WinitSettings>,
-    mut screen: Single<&mut Node, (With<Screen>, Without<Pict>, Without<Ground>, Without<Glow>)>,
-    mut ground: Single<&mut Node, (With<Ground>, Without<Pict>, Without<Glow>)>,
-    mut glow: Single<(&mut Node, &mut Visibility), (With<Glow>, Without<Pict>)>,
-    mut pics: Query<(&Pict, &mut Node, &mut ImageNode, &mut Visibility, &mut UiTransform)>,
+    mut screen: Single<&mut Node, (With<Screen>, Without<Pict>)>,
+    mut pics: Query<(&Pict, &mut Node, &mut ImageNode, &mut Visibility)>,
 ) {
     let g = &mut *g;
     let (w, h) = (win.width().max(320.0), win.height().max(240.0));
@@ -51,10 +49,7 @@ pub(super) fn picture(
         }
         if g.art.is_empty() {
             for (n, s) in soapera::art::bits() {
-                g.art.insert(
-                    n.into(),
-                    vec![(images.add(picture_of(s.w as usize, s.h as usize, s.px)), s.w as f32, s.h as f32)],
-                );
+                g.art.insert(n.into(), vec![skin(&mut images, (s.w as usize, s.h as usize, s.px))]);
             }
         }
         for p in g.show.pics.iter().chain(&g.show.cast) {
@@ -65,7 +60,7 @@ pub(super) fn picture(
                     .map(|i| {
                         if man { soapera::tools::person(&book, a, i, way) } else { soapera::tools::paint(&book, a, i) }
                     })
-                    .map(|(w, h, px)| (images.add(picture_of(w, h, px)), w as f32, h as f32))
+                    .map(|a| skin(&mut images, a))
                     .collect();
                 g.art.insert(p.key.clone(), v);
             }
@@ -78,58 +73,27 @@ pub(super) fn picture(
     }
     // 落在屏幕真实的点上，边才不糊
     let sf = win.scale_factor();
-    let z = g.show.z;
-    let snap = |v: f32, k: f32| px((v * k * sf).round() / sf);
-    let (l, t) = (snap(-g.show.cam.0, z), snap(-g.show.cam.1, z));
-    if ground.left != l || ground.top != t {
-        (ground.left, ground.top) = (l, t);
-    }
-    for (p, mut n, mut i, mut v, mut r) in &mut pics {
-        let list = if p.0 { &g.show.cast } else { &g.show.pics };
-        let Some((a, art)) = list.get(p.1).and_then(|a| Some((a, g.art.get(&a.key)?))) else {
+    let snap = |v: f32| px((v * k * sf).round() / sf);
+    for (p, mut n, mut i, mut v) in &mut pics {
+        let Some((a, art)) = g.show.cast.get(p.0).and_then(|a| Some((a, g.art.get(&a.key)?))) else {
             see(&mut v, false);
             continue;
         };
         see(&mut v, true);
-        let (img, w, h) = &art[a.frame % art.len()];
-        let k = if p.0 { k } else { z };
+        let skin = &art[a.frame % art.len()];
         let want = Node {
             position_type: PositionType::Absolute,
-            left: snap(a.x, k),
-            top: snap(a.y, k),
-            width: px(w * k),
-            height: px(h * k),
+            left: snap(a.x),
+            top: snap(a.y),
+            width: px(skin.w as f32 * k),
+            height: px(skin.h as f32 * k),
             ..default()
         };
         if *n != want {
             *n = want;
         }
-        let spin = Rot2::degrees(a.spin);
-        if r.rotation != spin {
-            r.rotation = spin;
-        }
-        if i.image != *img || i.flip_x != a.flip || i.color != rgb(a.tint) {
-            (i.image, i.flip_x, i.color) = (img.clone(), a.flip, rgb(a.tint));
-        }
-    }
-    see(&mut glow.1, g.show.glow.is_some());
-    if let Some((c, x, y)) = g.show.glow.take() {
-        let want = Node {
-            position_type: PositionType::Absolute,
-            left: snap(x as f32, z),
-            top: snap(y as f32, z),
-            width: px(c.w as f32 * z),
-            height: px(c.h as f32 * z),
-            ..default()
-        };
-        if *glow.0 != want {
-            *glow.0 = want;
-        }
-        if let Some(mut img) = images.get_mut(&g.glow) {
-            if img.width() != c.w as u32 || img.height() != c.h as u32 {
-                *img = blank(c.w as u32, c.h as u32);
-            }
-            img.data = Some(c.px);
+        if i.image != skin.img || i.flip_x != a.flip {
+            (i.image, i.flip_x) = (skin.img.clone(), a.flip);
         }
     }
     let Some(mut img) = images.get_mut(&g.picture) else { return };
@@ -141,6 +105,9 @@ pub(super) fn picture(
     if screen.width != nw || screen.height != nh {
         (screen.width, screen.height) = (nw, nh);
     }
+}
+fn skin(images: &mut Assets<Image>, (w, h, px): (usize, usize, Vec<u8>)) -> Skin {
+    Skin { img: images.add(picture_of(w, h, px.clone())), w, h, px }
 }
 pub(super) fn picture_of(w: usize, h: usize, px: Vec<u8>) -> Image {
     let mut m = blank(w as u32, h as u32);
@@ -163,23 +130,15 @@ pub(super) fn words(
     win: Single<&Window>,
     mut slots: Query<
         (&Slot, &mut Node, &mut Visibility, &mut GlobalZIndex, &Children),
-        (Without<Part>, Without<Screen>, Without<Pict>, Without<Ground>, Without<Glow>),
+        (Without<Part>, Without<Screen>, Without<Pict>),
     >,
     mut boxes: Query<
         (&mut BackgroundColor, &mut BorderColor, &mut Node),
-        (
-            Without<Part>,
-            Without<Slot>,
-            Without<SlotText>,
-            Without<Pict>,
-            Without<Ground>,
-            Without<Screen>,
-            Without<Glow>,
-        ),
+        (Without<Part>, Without<Slot>, Without<SlotText>, Without<Pict>, Without<Screen>),
     >,
     mut texts: Query<
         (&SlotText, &mut Text, &mut TextColor, &mut Node),
-        (Without<Part>, Without<Slot>, Without<Pict>, Without<Ground>, Without<Screen>, Without<Glow>),
+        (Without<Part>, Without<Slot>, Without<Pict>, Without<Screen>),
     >,
     mut parts: Query<
         (
@@ -191,7 +150,7 @@ pub(super) fn words(
             Option<&mut TextColor>,
             Option<&mut BackgroundColor>,
         ),
-        (Without<Slot>, Without<Pict>, Without<Ground>, Without<Screen>, Without<Glow>),
+        (Without<Slot>, Without<Pict>, Without<Screen>),
     >,
     mut plain: Query<&mut Text, (Without<Part>, Without<SlotText>)>,
     mut input: Single<&mut EditableText, With<Typing>>,

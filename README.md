@@ -16,7 +16,7 @@
 
 | 打起来 | 聊起来 |
 |---|---|
-| ![断天关上，一道紫色闪电打中铁罗汉](docs/images/battle.png) | ![雨夜山神庙，几个人围着火堆](docs/images/temple.png) |
+| ![峡谷里，红机甲隔着岩浆一炮打中蓝炮二](docs/images/battle.png) | ![雨夜山神庙，几个人围着火堆](docs/images/temple.png) |
 
 ## 要准备什么
 
