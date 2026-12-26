@@ -172,7 +172,7 @@ pub(super) fn panels(
         }
     }
 }
-/// 右下角的按键图：WASD 走路，E 做事，回车说话；停下来等他的时候多一个空格
+/// 右下角的按键图：WASD 走路，回车说话、行动；停下来等他的时候多一个空格
 pub(super) fn guide(
     mut g: ResMut<Game>,
     mut commands: Commands,
@@ -185,7 +185,7 @@ pub(super) fn guide(
         if w.stopped.is_some() {
             v.push(("空格".into(), "跳过".into()));
         }
-        v.extend([("E".into(), "做出行为".into()), ("回车".into(), "说话".into())]);
+        v.push(("回车".into(), "说话、行动".into()));
         (v, w.curtain)
     };
     let Some((e, _, mut v, mut n)) = q.iter_mut().find(|q| *q.1 == Part::Keys) else { return };
@@ -231,7 +231,7 @@ pub(super) fn guide(
         ));
     };
     let row = || Node { align_items: AlignItems::Center, column_gap: px(8), ..default() };
-    let (extra, main) = caps.split_at(caps.len() - 2);
+    let (extra, main) = caps.split_at(caps.len() - 1);
     let column = |p: &mut ChildSpawnerCommands, list: &[(String, String)]| {
         p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), ..default() }).with_children(|p| {
             for (k, l) in list {

@@ -180,7 +180,7 @@ pub(super) fn words(
         (Without<Part>, Without<Slot>, Without<Pict>, Without<Ground>, Without<Screen>, Without<Glow>),
     >,
     mut parts: Query<
-        (&Part, &mut Node, &mut Visibility, Option<&Children>, Option<&mut Text>),
+        (&Part, &mut Node, &mut Visibility, Option<&Children>, Option<&mut Text>, Option<&mut TextColor>),
         (Without<Slot>, Without<Pict>, Without<Ground>, Without<Screen>, Without<Glow>),
     >,
     mut plain: Query<&mut Text, (Without<Part>, Without<SlotText>)>,
@@ -257,7 +257,16 @@ pub(super) fn words(
         let w = g.core.w.lock();
         w.hint.clone()
     };
-    for (p, mut n, mut v, kids, t) in &mut parts {
+    let gray = format!("{hint}（按 → 填进去）");
+    let ours = matches!(g.mode, Mode::Say | Mode::Do);
+    for (p, mut n, mut v, kids, t, c) in &mut parts {
+        // 说话、行动两个名字并排摆着，正用着的那个是亮的
+        if let (Part::BarName | Part::BarDo, Some(mut c)) = (p, c) {
+            let want = rgb(if ours && (*p == Part::BarDo) != (g.mode == Mode::Do) { DIM } else { GOLD });
+            if c.0 != want {
+                c.0 = want;
+            }
+        }
         match p {
             Part::Jobs => {
                 see(&mut v, !s.jobs.is_empty());
@@ -321,12 +330,17 @@ pub(super) fn words(
                     put(
                         &mut t,
                         match g.mode {
-                            Mode::Say => "说",
-                            Mode::Do => "做",
+                            Mode::Say | Mode::Do => "说话",
                             Mode::Talk => "跟导演说",
                             _ => "▶",
                         },
                     );
+                }
+            }
+            Part::BarDo | Part::BarSwap => {
+                let d = if ours { Display::Flex } else { Display::None };
+                if n.display != d {
+                    n.display = d;
                 }
             }
             Part::Ghost => {
@@ -336,11 +350,12 @@ pub(super) fn words(
                         &mut t,
                         if !on {
                             ""
+                        } else if g.mode == Mode::Do && !hint.is_empty() {
+                            &gray
                         } else {
                             match g.mode {
                                 Mode::Say => "说点什么，回车说出口；空着回车就是不说了",
-                                Mode::Do if hint.is_empty() => "想做什么，写下来",
-                                Mode::Do => &hint,
+                                Mode::Do => "想做什么，写下来，回车就动手",
                                 Mode::Talk => "戏外的话，戏里的人听不见",
                                 _ => "想看什么、想演谁，随便说",
                             }

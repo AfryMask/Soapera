@@ -38,8 +38,9 @@ scripts/setup-voice.sh                                    # optional local voice
 | Key | Action |
 |---|---|
 | WASD / arrows | Walk |
-| Enter | Speak |
-| E | Do something |
+| Enter | Open the input box; press again to send |
+| Tab | In the box, switch between speaking and doing something |
+| Right arrow | Accept the grey suggestion |
 | Space | Pass when the play is waiting for you |
 | Click the director | Talk to him out of character |
 | Scroll wheel | Up to zoom in, down to zoom out until the whole map shows |

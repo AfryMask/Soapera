@@ -82,6 +82,9 @@ enum Part {
     Right,
     Bar,
     BarName,
+    /// 说话框里另外两样字：“行动”，和怎么切换
+    BarDo,
+    BarSwap,
     Ghost,
     Jobs,
     JobsText,
@@ -99,6 +102,8 @@ struct Game {
     core: Arc<Core>,
     show: Show,
     mode: Mode,
+    /// 上回是说话还是行动，按回车还开那一种
+    last: Mode,
     /// 打开输入框以后过两帧再给光标，免得把按的那个键也打进去
     wait: u8,
     pinyin: f64,
@@ -387,6 +392,13 @@ fn setup(
                 Part::BarName,
                 Node { flex_shrink: 0.0, ..default() },
             ));
+            p.spawn((
+                Text::new("行动"),
+                font(FONT),
+                TextColor(rgb(DIM)),
+                Part::BarDo,
+                Node { flex_shrink: 0.0, ..default() },
+            ));
             p.spawn(Node { flex_grow: 1.0, ..default() }).with_children(|p| {
                 p.spawn((
                     Text::new(""),
@@ -405,6 +417,13 @@ fn setup(
                     Typing,
                 ));
             });
+            p.spawn((
+                Text::new("Tab 切换"),
+                font(FONT),
+                TextColor(rgb(DIM)),
+                Part::BarSwap,
+                Node { flex_shrink: 0.0, ..default() },
+            ));
         });
     // 导演要摆的面板，空着就什么都没有
     for (part, side) in [(Part::Left, (px(16), auto())), (Part::Right, (auto(), px(16)))] {
@@ -438,6 +457,7 @@ fn setup(
         show: Show::with(core.sound.clone()),
         core,
         mode: Mode::Off,
+        last: Mode::Say,
         wait: 0,
         pinyin: -1.0,
         rows: default(),
@@ -468,6 +488,9 @@ impl Game {
         if self.mode != m {
             self.core.hold(m == Mode::Talk, matches!(m, Mode::Say | Mode::Do));
             (self.mode, self.wait) = (m, 2);
+            if matches!(m, Mode::Say | Mode::Do) {
+                self.last = m;
+            }
         }
     }
     fn send(&mut self, t: &str) {

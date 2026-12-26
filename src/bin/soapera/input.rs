@@ -20,13 +20,18 @@ pub(super) fn keys(
     let down: Vec<KeyboardInput> =
         ev.read().filter(|k| k.state == ButtonState::Pressed && !k.repeat).cloned().collect();
     let hit = |c: &[KeyCode]| down.iter().any(|k| c.contains(&k.key_code));
-    // 灰字亮着的时候，Tab 把它填进框里，接着改
+    // Tab 换成说话还是行动，打了一半的字留着
+    if hit(&[KeyCode::Tab]) && !input.is_composing() && matches!(g.mode, Mode::Say | Mode::Do) {
+        g.mode = if g.mode == Mode::Say { Mode::Do } else { Mode::Say };
+        g.last = g.mode;
+    }
+    // 灰字亮着的时候，按右把它填进框里，接着改
     let gray = if g.mode == Mode::Do && input.value().to_string().is_empty() {
         g.core.w.lock().hint.clone()
     } else {
         String::new()
     };
-    if hit(&[KeyCode::Tab]) && !input.is_composing() && !gray.is_empty() {
+    if hit(&[KeyCode::ArrowRight]) && !input.is_composing() && !gray.is_empty() {
         input.queue_edit(TextEdit::Insert(gray.into()));
     }
     // 幕一合，戏里的话就不收了，框里没打完的也清掉
@@ -79,10 +84,7 @@ pub(super) fn keys(
         return;
     }
     if hit(&[KeyCode::Enter, KeyCode::NumpadEnter]) {
-        return g.mode(Mode::Say);
-    }
-    if hit(&[KeyCode::KeyE]) {
-        return g.mode(Mode::Do);
+        return g.mode(g.last);
     }
     if stopped && hit(&[KeyCode::Space]) {
         return g.core.player("跳过", "");

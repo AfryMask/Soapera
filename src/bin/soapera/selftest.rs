@@ -92,7 +92,11 @@ pub(super) fn shots(
     let (what, arg) = line.split_once(':').unwrap_or((&line, ""));
     match what {
         "敲" => {
-            let (code, key) = if arg == "回车" { (KeyCode::Enter, Key::Enter) } else { (KeyCode::Tab, Key::Tab) };
+            let (code, key) = match arg {
+                "回车" => (KeyCode::Enter, Key::Enter),
+                "右" => (KeyCode::ArrowRight, Key::ArrowRight),
+                _ => (KeyCode::Tab, Key::Tab),
+            };
             tap(code, key);
         }
         "录" => booth.hit = true,
