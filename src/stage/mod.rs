@@ -46,6 +46,8 @@ pub struct Queue {
     nudged: bool,
     /// 编剧先交了地方和人，剧情还没写完
     pub early: bool,
+    /// 导演想拉幕，还差人，等齐了叫他
+    pub eager: bool,
 }
 impl Queue {
     pub fn painted_all(&self) -> bool {
@@ -156,6 +158,7 @@ impl Core {
                 typing: false,
                 nudged: false,
                 early: false,
+                eager: false,
             }),
             cv: Condvar::new(),
             keys: Mutex::default(),
@@ -289,6 +292,25 @@ impl Core {
     }
     fn end(&self, h: &Halt) {
         self.runs.lock().retain(|r| !Arc::ptr_eq(&r.halt, h));
+    }
+    /// 拉幕还差谁、差什么。玩家和地图非有不可；有台词的等一等，等久了就不等；龙套不等，画好了自己上场
+    pub fn lacking(&self, w: &World) -> Vec<String> {
+        let p = w.player().unwrap_or_default();
+        let place = w.place_of(&p);
+        let soon = |n: &str| {
+            let runs = self.runs.lock();
+            runs.iter().any(|r| r.who == "道具组" && r.what == n && r.born.elapsed().as_secs() < 45)
+        };
+        let mut miss: Vec<String> = w
+            .present(&place)
+            .into_iter()
+            .filter(|n| !w.art.contains_key(n))
+            .filter(|n| *n == p || w.actor(n).is_some_and(|a| a.active && soon(n)))
+            .collect();
+        if w.layout(&place).is_none() {
+            miss.push(format!("{place}的地图"));
+        }
+        miss
     }
     /// 把活交到一个人手里
     fn give(&self, c: &mut Claude, h: &Halt) {
@@ -534,10 +556,19 @@ impl Core {
                 saved = (w.log.len(), Instant::now());
                 self.save(&w);
             }
+            let set = w.curtain && w.player().is_some() && self.lacking(&w).is_empty();
+            let shut = w.curtain;
             drop(w);
             let mut q = self.q.lock();
             if q.quit {
                 return;
+            }
+            // 早先没让他拉幕，现在能拉了
+            if q.eager && (set || !shut) {
+                q.eager = false;
+                if shut {
+                    q.events.push("现在可以拉幕了。还没画好的不等了，画好自己上场".into());
+                }
             }
             q.events.extend(due);
             if !waiting {

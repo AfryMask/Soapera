@@ -52,6 +52,8 @@ pub fn path() -> String {
         std::env::var("PATH").unwrap_or_default()
     )
 }
+/// 连着这么久没有一点回音，就当断了，换人重来
+const SILENT: Duration = Duration::from_secs(30);
 /// 起一个命令行。环境清干净，只留用得着的几样：登录要 HOME，联网可能要代理
 pub(crate) fn command(bin: &str) -> Command {
     let dir = paths::scratch();
@@ -144,6 +146,7 @@ impl Claude {
                 "",
                 "--disable-slash-commands",
                 "--no-session-persistence",
+                "--include-partial-messages", // 一个字一个字报，好知道他还活着
                 "--system-prompt",
                 &self.system,
             ])
@@ -198,6 +201,8 @@ impl Claude {
             + "\n";
         let (tx, rx) = mpsc::channel::<()>();
         let (c2, i2, halt, enough) = (child.clone(), i.clone(), self.halt.clone(), self.enough.clone());
+        let heard = Arc::new(Mutex::new(Instant::now()));
+        let last = heard.clone();
         std::thread::spawn(move || {
             let mut left = limit;
             let mut told = false;
@@ -211,7 +216,8 @@ impl Claude {
                         json!({"type": "control_request", "request_id": "halt", "request": {"subtype": "interrupt"}})
                     );
                 }
-                if left.is_zero() {
+                // 半天没有一点回音，多半是网断了，别傻等
+                if left.is_zero() || last.lock().elapsed() > SILENT {
                     let _ = c2.lock().kill();
                     return;
                 }
@@ -227,6 +233,11 @@ impl Claude {
         if sent {
             let mut b = String::new();
             while o.read_line(&mut b).is_ok_and(|n| n > 0) {
+                *heard.lock() = Instant::now();
+                if b.starts_with(r#"{"type":"stream_event""#) {
+                    b.clear();
+                    continue;
+                }
                 trace(self.url.rsplit('/').next().unwrap_or(""), &format!("{:.1} {b}", t.elapsed().as_secs_f32()));
                 let v: Value = serde_json::from_str(&b).unwrap_or_default();
                 b.clear();

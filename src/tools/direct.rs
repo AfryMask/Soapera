@@ -449,6 +449,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
         }
         "effect" => {
             let k = st(a, "kind").to_string();
+            let mut said = "好了".to_string();
             if k == "特效" || k == "停特效" {
                 let (t, at, to) = (st(a, "text"), st(a, "at"), st(a, "to"));
                 if k == "停特效" {
@@ -545,21 +546,23 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 if pl.is_empty() {
                     return Err(format!("{p}还没有 place"));
                 }
-                let mut miss: Vec<String> = w
-                    .present(&pl)
-                    .into_iter()
-                    .filter(|n| w.things[n].actor.is_some() && !w.art.contains_key(n))
-                    .collect();
-                if w.layout(&pl).is_none() {
-                    miss.push(format!("{pl}的地图"));
-                }
+                let miss = core.lacking(w);
                 if !miss.is_empty() {
+                    core.q.lock().eager = true;
                     return Err(format!("还没画好：{}。画好引擎会叫你；没叫道具组画的，用 ask 叫", miss.join("、")));
                 }
                 (w.curtain, w.ended) = (false, false);
                 core.warm();
                 if w.title.is_empty() {
                     w.title = st(a, "text").into();
+                }
+                let late: Vec<String> = w
+                    .present(&pl)
+                    .into_iter()
+                    .filter(|n| w.things[n].actor.is_some() && !w.art.contains_key(n))
+                    .collect();
+                if !late.is_empty() {
+                    said = format!("好了。{}还没画好，画好自己上场，那以前别叫他们说话、做事", late.join("、"));
                 }
             }
             if k == "合幕" || k == "落幕" {
@@ -618,7 +621,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
             }
             w.fx.push([k.clone(), st(a, "at").into(), st(a, "text").into(), st(a, "color").into()]);
             w.note("画面", "", "", "", format!("{k} {} {}", st(a, "at"), st(a, "text")).trim(), false);
-            text("好了")
+            text(said)
         }
         "control" => {
             if let Some(v) = a["voice"].as_bool() {

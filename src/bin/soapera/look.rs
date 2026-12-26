@@ -1217,6 +1217,9 @@ impl Show {
             if w.inner(n) && self.men[n].path.is_empty() {
                 continue;
             }
+            if w.things[n].actor.is_some() && !w.art.contains_key(n) {
+                continue; // 还没画好的演员算没上场，不单挂个名字
+            }
             let (x, mut y) = (x - cx, head - 1.0 - cy);
             // 人贴着画面上边，头顶没地方了，名字也留在画面里
             if (foot - cy) * k > 12.0 {

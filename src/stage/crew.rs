@@ -219,7 +219,11 @@ impl Core {
         let r = if gpt {
             cast.codex.as_mut().unwrap().turn(&cast.threads[who][0], &msg, Duration::from_secs(60), halt)
         } else {
-            cast.own.last_mut().unwrap().1.turn(&msg, Duration::from_secs(60))
+            let c = &mut cast.own.last_mut().unwrap().1;
+            let r = c.turn(&msg, Duration::from_secs(60));
+            // 没回音就再叫一遍，已经说了做了的不再来
+            let mute = !self.w.lock().log[from..].iter().any(|l| l.who == who);
+            if r.is_err() && mute && !cut(halt) { c.turn(&msg, Duration::from_secs(60)) } else { r }
         };
         if gpt && r.is_err() && !cut(halt) {
             cast.codex = None; // 断了就重开一个，下回再叫
@@ -435,7 +439,10 @@ impl Core {
                 )
             });
             self.give(c, &halt);
-            let r = c.turn(&ask, Duration::from_secs(120));
+            let mut r = c.turn(&ask, Duration::from_secs(120));
+            if r.is_err() && !cut(&halt) && !self.q.lock().quit {
+                r = c.turn(&ask, Duration::from_secs(120));
+            }
             self.w.lock().done("配音组正在找声音");
             all.iter().for_each(|x| self.end(&x.2));
             if self.q.lock().quit {
@@ -560,10 +567,7 @@ impl Core {
             let ok = name.is_empty() || core.w.lock().art.contains_key(&name);
             let ready = {
                 let w = core.w.lock();
-                let p = w.player().map(|p| w.place_of(&p)).unwrap_or_default();
-                w.curtain
-                    && w.layout(&p).is_some()
-                    && w.present(&p).iter().all(|n| w.actor(n).is_none() || w.art.contains_key(n))
+                w.curtain && w.player().is_some() && core.lacking(&w).is_empty()
             };
             let mut q = core.q.lock();
             q.painting.remove(&job);
@@ -627,7 +631,26 @@ impl Core {
         };
         let mut c = self.painter();
         self.give(&mut c, halt);
-        let mut r = c.turn(ask, Duration::from_secs(400));
+        // 平常画一个人二三十秒。那头有时候没了回音，到点就换一个人重画，别把整出戏拖住
+        let limit = if ask.contains("地图") {
+            200
+        } else if name.starts_with("正在创建") || job == "颜色" {
+            70
+        } else {
+            100
+        };
+        // 改已经有的画，得看这回交没交新的
+        let look = |w: &World| {
+            let a = w.art.get(job).map(|a| (a.frames.clone(), a.front.clone(), a.back.clone()));
+            (a, w.drafts.keys().any(|k| ask.contains(k.as_str())))
+        };
+        let was = look(&self.w.lock());
+        let mut r = c.turn(ask, Duration::from_secs(limit));
+        if r.is_err() && !cut(halt) && look(&self.w.lock()) == was {
+            c = self.painter();
+            self.give(&mut c, halt);
+            r = c.turn(ask, Duration::from_secs(limit * 2));
+        }
         // 他只打了样的地图：几个人同时画图块，拼好再让他看一眼
         while let Some((map, n)) = {
             let w = self.w.lock();
