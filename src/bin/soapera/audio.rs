@@ -49,16 +49,19 @@ pub(super) fn voice(
         }
     }
     let want = {
-        let w = g.core.w.lock();
+        let mut w = g.core.w.lock();
+        g.show.flip(&mut w);
         // 幕没拉开的时候，放引擎自带的开场曲；拉开了才归导演
         let lobby = g.show.front && (!w.ended || w.tune.is_empty());
-        if w.no_music {
+        let want = if w.no_music {
             Err(None)
         } else if lobby {
             Err(Some(std::path::PathBuf::from(assets()).join("opening.ogg")))
         } else {
             Ok(w.tunes.get(&w.tune).cloned())
-        }
+        };
+        g.show.flip(&mut w);
+        want
     };
     let s = &g.core.sound;
     let want = match want {

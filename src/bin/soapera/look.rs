@@ -3,9 +3,9 @@ use soapera::{
     art::{Canvas, FLOOR, Kit, TALL, curtain, floor},
     magic,
     sound::{Clip, DIRECTOR, Sound},
-    world::World,
+    world::{Fx, World},
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Side {
@@ -140,11 +140,20 @@ struct Cue {
     tone: String,
     /// 取货的号
     key: Option<String>,
-    /// 轮到它以后等了多久
+    /// 轮到它以后等了多久：等招做好、等话音
     wait: f32,
+    /// 等别的凑齐，等了多久
+    held: f32,
+    born: f32,
     /// 只出字不出声
     mute: bool,
     to: String,
+    /// 画面上的一下、账本的一处变化
+    fx: Option<Fx>,
+}
+/// 特效自带的音效，取货的号
+fn hum(s: &std::sync::Arc<Sound>, l: &serde_json::Value) -> Option<String> {
+    s.noise(l["sound"].as_str().unwrap_or(""), l["secs"].as_f64().unwrap_or(1.5))
 }
 struct Say {
     to: String,
@@ -228,6 +237,20 @@ pub struct Show {
     until: f32,
     /// 特效、音效最早什么时候能放：不用等上一句话说完，开口一秒后就行
     free: f32,
+    /// 最近那一招什么时候打中
+    hit: f32,
+    /// 这一口气的东西凑齐了，后头的接着演就行
+    set: bool,
+    /// 谁想动手，等着导演判：什么时候说的
+    pend: HashMap<String, f32>,
+    /// 导演正在想
+    boss: bool,
+    quiet: bool,
+    /// 晚到的音效：取货的号，过了什么时候就不要了
+    late: Vec<(String, f32)>,
+    /// 画面上幕合着没有、落幕了没有
+    shut: bool,
+    over: bool,
     /// 该出声的文件，画面那边拿去放
     pub play: Vec<std::path::PathBuf>,
     /// 立刻闭嘴
@@ -294,7 +317,7 @@ impl Show {
     }
     /// 台上有人正说着，或者还有话没说
     pub fn talking(&self) -> bool {
-        self.t < self.until || !self.cues.is_empty()
+        self.t < self.until || self.cues.iter().any(|c| c.fx.is_none())
     }
     /// 这一格上正有人经过
     pub fn taken(&self, q: [i32; 2]) -> bool {
@@ -327,7 +350,8 @@ impl Show {
         let t = self.t;
         self.me = w.player().unwrap_or_default();
         self.hear(w);
-        self.voices(w);
+        self.voices(w, &busy);
+        self.flip(w);
         self.front = w.curtain && self.open <= 0.0 && (!self.seen || w.ended);
         // 幕
         let to = if w.curtain { 0.0 } else { 1.0 };
@@ -410,192 +434,321 @@ impl Show {
         if self.card.as_ref().is_some_and(|c| self.t > c.1 + 2.4) {
             self.card = None;
         }
+        self.flip(w);
+        // 盖着的那些，画面上走到哪儿、朝哪边都不算数
+        let old = |n: &String| self.cues.iter().filter_map(|c| c.fx.as_ref()).any(|f| f.kind == "账" && f.at == *n);
+        self.stuck.retain(|x| !old(&x.0));
+        self.turned.retain(|x| !old(&x.0));
     }
 
-    /// 账本上新添的事，变成气泡、旁白、效果
+    /// 账本上新添的事，照先后排好队：台词、特效、音效、震一下、谁倒了、谁挪了窝
     fn hear(&mut self, w: &mut World) {
-        let t = self.t;
-        for [k, at, text, color] in std::mem::take(&mut w.fx) {
-            let col = u32::from_str_radix(color.trim_start_matches('#'), 16)
-                .ok()
-                .filter(|_| color.len() == 7)
-                .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8]);
-            match k.as_str() {
-                "震" => self.shake = 0.7,
-                "闪" => self.flash = 0.85,
-                "变暗" => self.dark.1 = 0.42,
-                "变亮" => self.dark.1 = 1.0,
-                "飘字" => self.floats.push((at, text, col.unwrap_or([255, 226, 140]), t)),
-                "动画" => {
-                    if let Some(m) = w.pos_of(&at) {
-                        for i in 0..26 {
-                            let a = i as f32 * 0.61;
-                            self.sparks.push((
-                                m[0] as f32 * 16.0 + 8.0,
-                                m[1] as f32 * 16.0 + 4.0,
-                                a.cos() * (14.0 + (i % 5) as f32 * 7.0),
-                                a.sin() * (14.0 + (i % 4) as f32 * 7.0) - 14.0,
-                                t,
-                                col.unwrap_or([255, 200, 96]),
-                            ));
-                        }
-                    }
-                }
-                "挪" => match self.men.get_mut(&at) {
-                    Some(m) if m.goal[0] >= 0 && w.things.get(&at).is_some_and(|t| t.place == m.place) => {
-                        m.fling = Some([m.x, m.y, 0.0, 0.0])
-                    }
-                    _ => drop(self.men.remove(&at)),
-                },
-                "拉幕" => {
-                    self.dark = (1.0, 1.0);
-                    if !text.is_empty() {
-                        self.card = Some((text, t + 2.0));
-                    }
-                }
-                "清台" => {
-                    self.seen = false;
-                    self.men.clear();
-                    self.said.clear();
-                    self.cues.clear();
-                    self.casts.clear();
-                    (self.until, self.free, self.hush) = (0.0, 0.0, true);
-                    self.read = text.parse().ok();
-                    self.folk.clear();
-                    self.queue.clear();
-                }
-                _ => {}
-            }
+        let mut fx: VecDeque<Fx> = std::mem::take(&mut w.fx).into();
+        // 换了一出：前头的都不要了
+        if let Some(i) = fx.iter().rposition(|f| f.kind == "清台") {
+            self.read = fx.drain(..=i).next_back().map(|f| f.after);
+            self.seen = false;
+            self.men.clear();
+            self.said.clear();
+            self.cues.clear();
+            self.casts.clear();
+            self.pend.clear();
+            self.late.clear();
+            (self.until, self.free, self.hit, self.hush) = (0.0, 0.0, 0.0, true);
+            self.folk.clear();
+            self.queue.clear();
+        }
+        if !self.cues.iter().any(|c| c.kind == "幕") && !fx.iter().any(|f| f.kind == "幕") {
+            (self.shut, self.over) = (w.curtain, w.ended);
         }
         // 翻开存档时，以前的不再说一遍
-        let from = self.read.unwrap_or(if w.log.len() > 12 { w.log.len() } else { 0 });
+        let from = self.read.unwrap_or(if w.log.len() > 12 { w.log.len() } else { 0 }).min(w.log.len());
         let on = !w.no_voice && self.sound.as_ref().is_some_and(|s| s.on);
-        let cue = |kind, who: &str, to: &str, text: &str, tone: &str| Cue {
-            kind,
-            who: who.into(),
-            to: to.into(),
-            text: text.into(),
-            tone: tone.into(),
-            key: None,
-            wait: 0.0,
-            mute: false,
-        };
         // 开场那句问话也念出来
         if on && !self.greeted && w.log.is_empty() {
-            self.cues.push_back(cue("导演", "导演", "", "今天想来点什么节目？", ""));
+            self.cues.push_back(self.cue("导演", "导演", "", "今天想来点什么节目？", ""));
         }
         self.greeted = true;
-        for l in &w.log[from.min(w.log.len())..] {
+        for i in from..=w.log.len() {
+            while let Some(f) = fx.pop_front_if(|f| f.after <= i || i == w.log.len()) {
+                // 幕合着，后头搭台子，不用排
+                if self.shut && self.open <= 0.0 && !self.cues.iter().any(|c| c.fx.is_some()) {
+                    self.apply(w, f);
+                } else {
+                    let kind = ["幕", "曲", "账"].into_iter().find(|k| *k == f.kind).unwrap_or("画");
+                    self.cues.push_back(Cue { fx: Some(f), ..self.cue(kind, "", "", "", "") });
+                }
+            }
+            let Some(l) = w.log.get(i) else { break };
+            // 导演有动静了，等着他的就不用等了
+            if ["特效", "音效", "旁白", "画面"].contains(&l.kind.as_str()) || l.kind == "账本" && l.who.is_empty()
+            {
+                self.pend.clear();
+            }
             match l.kind.as_str() {
                 // 玩家自己的，说了就算
                 _ if !l.secret && (l.who == self.me || l.who == "玩家") => {
                     if l.kind == "说" {
-                        let n = l.text.chars().count() as f32;
+                        let (t, n) = (self.t, l.text.chars().count() as f32);
                         self.said.insert(
                             l.who.clone(),
                             Say { to: l.to.clone(), text: l.text.clone(), born: t, till: t + 2.0 + n * 0.12 },
                         );
                     }
                 }
-                "说" if !l.secret => self.cues.push_back(cue("说", &l.who, &l.to, &l.text, &l.tone)),
+                "想做" => drop(self.pend.insert(l.who.clone(), self.t)),
+                "说" if !l.secret => self.cues.push_back(self.cue("说", &l.who, &l.to, &l.text, &l.tone)),
                 // 旁白也是导演说的，一张嘴
-                "导演" | "旁白" => self.cues.push_back(cue(
-                    if l.kind == "导演" { "导演" } else { "旁白" },
-                    "导演",
-                    "",
-                    &l.text,
-                    &l.tone,
-                )),
+                "导演" => self.cues.push_back(self.cue("导演", "导演", "", &l.text, &l.tone)),
+                "旁白" => self.cues.push_back(self.cue("旁白", "导演", "", &l.text, &l.tone)),
                 "画面" if l.text.starts_with("过了") => {
-                    self.cues.push_back(Cue { mute: true, ..cue("旁白", "导演", "", &l.text, "") })
+                    self.cues.push_back(Cue { mute: true, ..self.cue("旁白", "导演", "", &l.text, "") })
                 }
-                "特效" => self.cues.push_back(cue("特效", &l.who, "", &l.text, &l.to)),
+                "特效" => self.cues.push_back(self.cue("特效", &l.who, "", &l.text, &l.to)),
                 "音效" if self.sound.as_ref().is_some_and(|s| s.on) => {
-                    self.cues.push_back(cue("音效", &l.who, "", &l.text, &l.to))
+                    self.cues.push_back(self.cue("音效", &l.who, "", &l.text, &l.to))
                 }
                 _ => {}
             }
         }
         self.read = Some(w.log.len());
     }
+    fn cue(&self, kind: &'static str, who: &str, to: &str, text: &str, tone: &str) -> Cue {
+        let [who, to, text, tone] = [who, to, text, tone].map(String::from);
+        Cue { kind, who, to, text, tone, key: None, wait: 0.0, held: 0.0, born: self.t, mute: false, fx: None }
+    }
+    /// 轮到了，做出来
+    fn apply(&mut self, w: &World, f: Fx) {
+        let (t, Fx { kind, at, text, color, .. }) = (self.t, f);
+        let col = u32::from_str_radix(color.trim_start_matches('#'), 16)
+            .ok()
+            .filter(|_| color.len() == 7)
+            .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+        match kind.as_str() {
+            "幕" => (self.shut, self.over) = (text != "开", text == "落"),
+            "震" => self.shake = 0.7,
+            "闪" => self.flash = 0.85,
+            "变暗" => self.dark.1 = 0.42,
+            "变亮" => self.dark.1 = 1.0,
+            "飘字" => self.floats.push((at, text, col.unwrap_or([255, 226, 140]), t)),
+            "动画" => {
+                if let Some(m) = w.pos_of(&at) {
+                    for i in 0..26 {
+                        let a = i as f32 * 0.61;
+                        self.sparks.push((
+                            m[0] as f32 * 16.0 + 8.0,
+                            m[1] as f32 * 16.0 + 4.0,
+                            a.cos() * (14.0 + (i % 5) as f32 * 7.0),
+                            a.sin() * (14.0 + (i % 4) as f32 * 7.0) - 14.0,
+                            t,
+                            col.unwrap_or([255, 200, 96]),
+                        ));
+                    }
+                }
+            }
+            "挪" => match self.men.get_mut(&at) {
+                Some(m) if m.goal[0] >= 0 && w.things.get(&at).is_some_and(|t| t.place == m.place) => {
+                    m.fling = Some([m.x, m.y, 0.0, 0.0])
+                }
+                _ => drop(self.men.remove(&at)),
+            },
+            "拉幕" => {
+                self.dark = (1.0, 1.0);
+                if !text.is_empty() {
+                    self.card = Some((text, t + 2.0));
+                }
+            }
+            _ => {}
+        }
+    }
+    /// 还没演到的变化先盖住，换成原先的样子；再叫一次就换回来。中间不能松开账本的锁
+    pub fn flip(&mut self, w: &mut World) {
+        std::mem::swap(&mut w.curtain, &mut self.shut);
+        std::mem::swap(&mut w.ended, &mut self.over);
+        if let Some(f) = self.cues.iter_mut().filter_map(|c| c.fx.as_mut()).find(|f| f.kind == "曲") {
+            std::mem::swap(&mut w.tune, &mut f.text);
+        }
+        let mut done = HashSet::new();
+        for f in self.cues.iter_mut().filter_map(|c| c.fx.as_mut()).filter(|f| f.kind == "账") {
+            if done.insert(f.at.clone()) {
+                let real = w.things.remove(&f.at);
+                if let Some(t) = f.old.take() {
+                    w.things.insert(f.at.clone(), t);
+                }
+                f.old = real;
+            }
+        }
+    }
+    /// 玩家走了一步。他身上有还没演到的变化，只要不是要挪他，就从新地方算起。得在 flip 过的时候叫
+    pub fn follow(&mut self, me: &str, from: &(String, Option<[i32; 2]>), to: &(String, Option<[i32; 2]>)) {
+        for f in self.cues.iter_mut().filter_map(|c| c.fx.as_mut()).filter(|f| f.kind == "账" && f.at == me) {
+            if let Some(t) = f.old.as_mut().filter(|t| (&t.place, t.pos) == (&from.0, from.1)) {
+                (t.place, t.pos) = to.clone();
+            }
+        }
+    }
 
-    /// 一句一句地说：上一句说完才轮到下一句；声音等太久、没做成，就光出字
-    fn voices(&mut self, w: &World) {
-        let Some(s) = self.sound.clone() else { return };
-        if w.no_voice && self.cues.iter().any(|c| c.kind != "音效" && c.kind != "特效") {
-            self.hush = true;
+    /// 下一个轮到谁。幕没拉开，戏里的话先不说；幕全合上了，搭台子的事不用等前头的话
+    fn next(&self) -> Option<usize> {
+        let first = self.cues.front()?;
+        if self.open >= 0.9 && !self.shut || self.front || first.kind == "导演" {
+            return Some(0);
         }
-        for c in &mut self.cues {
-            if c.key.is_none() && c.kind == "音效" {
-                c.key = w.noises.get(&c.text).and_then(|(d, t)| s.noise(d, *t));
-            } else if c.key.is_none() && c.kind != "特效" && !c.mute {
-                let card = if c.kind != "说" {
-                    Some((DIRECTOR.0, DIRECTOR.1))
-                } else {
-                    w.voices.get(&c.who).map(|v| (v[0].as_str(), v[1].as_str()))
-                };
-                if let Some((d, l)) = card {
-                    c.key = s.say(d, l, &c.tone, &c.text);
-                    c.mute = c.key.is_none();
-                }
-            }
-        }
-        let ready = |c: &Cue| c.kind == "导演" || self.open >= 0.9 || self.front;
-        s.left.store(
-            if self.cues.iter().all(ready) { self.cues.len() + (self.t < self.until) as usize } else { 0 },
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        self.charge = None;
-        // 幕没拉开，戏里的话先不说
-        // 音效排到了就响，不占说话的工夫；没做好就等一小会儿，再不来就算了
-        while self.t >= self.free
-            && self.cues.front().is_some_and(|c| c.kind == "音效" || c.kind == "特效")
-            && (self.open >= 0.9 || self.front)
-        {
-            let c = self.cues.front_mut().unwrap();
-            c.wait += self.dt;
-            if c.kind == "特效" {
-                match w.magic.get(&c.text) {
-                    // 还没做好：先聚着气等，后头的话也等着
-                    None if c.wait < 40.0 && w.asked.iter().any(|a| a[0] == c.text) => {
-                        self.charge = Some(c.who.clone());
-                        return;
-                    }
-                    Some((_, None)) => {}
-                    // 没做成的算了；一直挂着的已经挂上了
-                    _ => {
-                        self.cues.pop_front();
-                        continue;
+        self.cues.iter().position(|c| c.fx.is_some()).filter(|_| self.shut && self.open <= 0.0)
+    }
+    /// 从第 i 个起、到下一句话为止，是一口气演的。还差什么：没做好的招是谁放的、差不差音效、差不差那句话的声音
+    fn lack(&self, w: &World, s: &std::sync::Arc<Sound>, i: usize) -> (Option<String>, bool, bool) {
+        let making = |k: &Option<String>| k.as_ref().is_some_and(|k| s.get(k) == Clip::Wait);
+        let (mut noise, mut cast) = (false, self.cues[i].kind == "特效");
+        for (j, c) in self.cues.iter().enumerate().skip(i) {
+            match c.kind {
+                "特效" if j > i && cast => break,
+                "特效" => {
+                    cast = true;
+                    match w.magic.get(&c.text) {
+                        None if w.asked.iter().any(|a| a[0] == c.text) => return (Some(c.who.clone()), false, false),
+                        Some((layers, None)) => {
+                            for l in layers.as_array().into_iter().flatten().filter(|l| l["type"] == "音效") {
+                                noise |= making(&hum(s, l));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                let c = self.cues.pop_front().unwrap();
-                self.free = self.t + w.magic.get(&c.text).map_or(0.0, |m| magic::length(&m.0) * 0.6);
-                self.until = self.until.max(self.free);
-                self.casts.push((c.text, c.who, c.tone, 0.0));
-                return;
-            }
-            match c.key.as_ref().map(|k| s.get(k)) {
-                Some(Clip::Wait) if c.wait < 4.0 => return,
-                Some(Clip::Ready(f, _)) => self.play.push(f),
+                "音效" => noise |= making(&c.key),
+                _ if c.fx.is_none() => return (None, noise, j > i && !w.no_voice && making(&c.key)),
                 _ => {}
             }
-            self.cues.pop_front();
         }
-        let ready = |c: &Cue| c.kind == "导演" || self.open >= 0.9 || self.front;
-        s.left.store(
-            if self.cues.iter().all(ready) { self.cues.len() + (self.t < self.until) as usize } else { 0 },
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if self.t < self.until || !self.cues.front().is_some_and(ready) {
-            return;
+        (None, noise, false)
+    }
+
+    /// 照先后演。话一句说完才轮到下一句；特效、音效、挨打、倒下是一口气的，凑齐了一起来，落在招打中的那一下
+    fn voices(&mut self, w: &World, busy: &(bool, Option<String>)) {
+        let Some(s) = self.sound.clone() else { return };
+        self.hush |= w.no_voice && !std::mem::replace(&mut self.quiet, w.no_voice);
+        self.quiet = w.no_voice;
+        // 导演这一轮想完了，没提他的事，就不等了
+        if std::mem::replace(&mut self.boss, busy.0) && !busy.0 {
+            self.pend.clear();
         }
-        let c = self.cues.front_mut().unwrap();
+        for c in self.cues.iter_mut().filter(|c| c.fx.is_none() && c.key.is_none() && c.kind != "特效" && !c.mute) {
+            if c.kind == "音效" {
+                c.key = w.noises.get(&c.text).and_then(|(d, t)| s.noise(d, *t));
+                continue;
+            }
+            let card = if c.kind != "说" {
+                Some((DIRECTOR.0, DIRECTOR.1))
+            } else {
+                w.voices.get(&c.who).map(|v| (v[0].as_str(), v[1].as_str()))
+            };
+            if let Some((d, l)) = card {
+                c.key = s.say(d, l, &c.tone, &c.text);
+                c.mute = c.key.is_none();
+            }
+        }
+        // 晚做好一点的音效，还赶得上就补上
+        let t = self.t;
+        self.late.retain(|(k, till)| match s.get(k) {
+            Clip::Ready(f, _) => {
+                self.play.push(f);
+                false
+            }
+            c => c == Clip::Wait && t < *till,
+        });
+        self.charge = None;
+        let mut asking = false;
+        while let Some(i) = self.next() {
+            let c = &self.cues[i];
+            if c.fx.is_none() && !["特效", "音效"].contains(&c.kind) {
+                if t < self.until {
+                    break;
+                }
+                if c.kind == "说" {
+                    // 他还要动手：等导演判了、招做好了，喊和放一起来，免得喊完半天才打过来
+                    let mine = self.cues.iter().skip(i + 1).find(|x| x.fx.is_none() && x.kind != "音效");
+                    let brew = mine.is_some_and(|x| {
+                        x.kind == "特效"
+                            && x.who == c.who
+                            && !w.magic.contains_key(&x.text)
+                            && w.asked.iter().any(|a| a[0] == x.text)
+                    });
+                    let act = busy.1.as_ref() == Some(&c.who) && t - c.born < 1.5;
+                    asking = act || self.pend.get(&c.who).is_some_and(|b| t - b < 10.0);
+                    if asking || brew && c.held < 12.0 {
+                        self.charge = brew.then(|| c.who.clone());
+                        self.cues[i].held += self.dt;
+                        break;
+                    }
+                }
+                self.speak(w, &s, i);
+                break;
+            }
+            if t < self.free || t < self.hit || (c.kind == "特效" && t < self.hit + 0.25) {
+                break;
+            }
+            let cast = c.kind == "特效";
+            if self.open > 0.0 && (cast || !self.set) {
+                let (who, noise, voice) = self.lack(w, &s, i);
+                // 导演的安排是一样样送来的，他正说着，就等他把这一口气说完，说到旁白就齐了
+                let last = self.cues.back().map_or(t, |c| c.born);
+                let talk = self.cues.iter().skip(i).any(|c| c.fx.is_none() && !["特效", "音效"].contains(&c.kind));
+                let more = busy.0 && !talk && t - last < 2.0 && t - self.cues[i].born < 4.5;
+                let c = &mut self.cues[i];
+                if let Some(who) = who.filter(|_| c.wait < 20.0) {
+                    c.wait += self.dt;
+                    self.charge = Some(who);
+                    break;
+                }
+                if noise && c.held < 2.5 || voice && c.held < if cast { 1.2 } else { 2.0 } || more {
+                    c.held += self.dt;
+                    break;
+                }
+            }
+            if self.cues[i].fx.as_ref().is_some_and(|f| f.kind == "幕" && f.text != "开")
+                && (t < self.until || !self.casts.is_empty() && self.cues[i].wait < 4.0)
+            {
+                self.cues[i].wait += self.dt;
+                break;
+            }
+            let c = self.cues.remove(i).unwrap();
+            self.set = true;
+            if std::env::var("CUES").is_ok() {
+                println!(
+                    "{t:.2} {} {} {}{}",
+                    c.kind,
+                    c.who,
+                    c.text,
+                    c.fx.as_ref().map_or(String::new(), |f| format!("{} {}", f.kind, f.at))
+                );
+            }
+            if let Some(f) = c.fx {
+                self.apply(w, f);
+            } else if cast {
+                // 没做成的算了；一直挂着的已经挂上了
+                if let Some((layers, None)) = w.magic.get(&c.text) {
+                    self.hit = t + magic::lands(layers);
+                    self.until = self.until.max(t + magic::length(layers) * 0.6).max(self.hit + 0.3);
+                    self.casts.push((c.text, c.who, c.tone, 0.0));
+                }
+            } else if let Some(k) = c.key {
+                self.late.push((k, t + 1.5));
+            }
+        }
+        let count = self.cues.iter().filter(|c| c.fx.is_none()).count() + (t < self.until) as usize;
+        // 正等着导演的，别反过来叫导演等
+        let left = if self.next().is_none() { 0 } else { count.min(if asking { 1 } else { usize::MAX }) };
+        s.left.store(left, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// 说第 i 句；声音等太久、没做成，就光出字
+    fn speak(&mut self, w: &World, s: &std::sync::Arc<Sound>, i: usize) {
+        let c = &mut self.cues[i];
         c.wait += self.dt;
         let got = c.key.as_ref().map(|k| s.get(k));
         if s.on && !c.mute && !w.no_voice && c.wait < 9.0 && got.as_ref().is_none_or(|g| *g == Clip::Wait) {
             return;
         }
-        let c = self.cues.pop_front().unwrap();
+        let c = self.cues.remove(i).unwrap();
         let n = c.text.chars().count() as f32;
         let secs = match got {
             Some(Clip::Ready(f, secs)) if !w.no_voice => {
@@ -604,8 +757,14 @@ impl Show {
             }
             _ => 0.9 + n * 0.1,
         };
+        if std::env::var("CUES").is_ok() {
+            println!("{:.2} {} {} {}（{secs:.1} 秒）", self.t, c.kind, c.who, c.text);
+        }
+        // 特效、音效不用等这句说完：平常开口一秒后就行，喊着放招的更快
+        let quick = self.cues.get(i).is_some_and(|x| x.kind == "特效" && x.who == c.who);
         self.until = self.t + secs + 0.2;
-        self.free = self.t + 1.0;
+        self.free = self.t + if quick { 0.5 } else { 1.0 };
+        self.set = false;
         let till = self.until + 2.0;
         self.said.insert(c.who, Say { to: c.to, text: c.text, born: self.t, till });
     }
@@ -1365,10 +1524,7 @@ impl Show {
                 Some("闪") => self.flash = 0.7,
                 _ => {
                     if let Some(s) = &self.sound {
-                        let k = s.noise(l["sound"].as_str().unwrap_or(""), l["secs"].as_f64().unwrap_or(1.5));
-                        if let Some(Clip::Ready(f, _)) = k.map(|k| s.get(&k)) {
-                            self.play.push(f);
-                        }
+                        self.late.extend(hum(s, &l).map(|k| (k, self.t + 0.7)));
                     }
                 }
             }

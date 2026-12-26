@@ -36,11 +36,12 @@ cargo test
 | 命令 | 干什么 | 花额度 |
 |---|---|---|
 | `cargo run --example art -- 目录` | 把一份存档里的画都存成图 | 不花 |
+| `cargo run --example icon -- assets/icon.png` | 重画程序的图标，再打包就换上了 | 不花 |
 | `cargo run --example paint -- 目录 "一口水缸"` | 让道具组画东西 | 花 |
 | `cargo run --example magic -- 目录 "剑气\|一道青色剑气横着飞出去"` | 让特效组做特效 | 花 |
 | `cargo run --bin text -- "点的戏" "说:你好" "做:推门"` | 用文字跑一出戏，最后报各组用了多久、折合多少钱 | 花 |
 
-目录要先建好。前三个默认用自带的山神庙，写 `LOAD=存档` 换别的。
+目录要先建好。`art`、`paint`、`magic` 默认用自带的山神庙，写 `LOAD=存档` 换别的。
 
 ## 环境变量
 
@@ -56,6 +57,7 @@ cargo test
 | `REC=目录` | 一打开就录，录到这个目录，不用点右下角的“录制”。窗口默认开到 1920×1080，高清屏上录出来是 4K。`mute.mkv` 是无损底片，人声、曲子各存一份，剪片子用这几样；`film.mp4` 能直接放，苹果电脑上边录边压，停了几秒就好，别的电脑停了以后还要压一会儿。配着 `HIDE=1` 就在后台录。要装 ffmpeg |
 | `KEYS=…` | 替玩家动手，见下面 |
 | `TRACE=目录` | 把跟各个 agent 来往的原话记下来。目录要先建好 |
+| `CUES=1` | 台词、特效、音效、倒下这些，轮到哪样就报一行：第几秒、是什么。查同不同步用 |
 | `FRAMES=1` | 走路时报每一帧花了多久 |
 | `DIRECTOR`、`WRITER`、`ACTOR`、`PROPS`、`TILES`、`MAGIC`、`VOICE` | 换某一组的模型。`gpt` 开头的走 `codex` 命令行 |
 | `DIRECTOR_EFFORT`、`ACTOR_EFFORT` | 想多少。写“不想”就是不思考 |

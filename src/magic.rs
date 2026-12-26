@@ -469,6 +469,18 @@ pub fn length(layers: &Value) -> f32 {
         })
         .fold(0.2, f32::max)
 }
+/// 什么时候打中：震的那一下；没有就看飞弹什么时候到，再没有就看闪和响
+pub fn lands(layers: &Value) -> f32 {
+    let of = |k: &'static str| layers.as_array().into_iter().flatten().filter(move |l| l["type"] == k);
+    let from = |l: &Value| num(l, "from", 0.0);
+    let first = |k| of(k).map(from).reduce(f32::min);
+    first("震")
+        .or(of("飞弹").map(|l| from(l) + num(l, "secs", 0.6)).reduce(f32::max))
+        .or(first("闪"))
+        .or(first("音效"))
+        .unwrap_or(length(layers) * 0.35)
+        .min(length(layers))
+}
 /// 到了点要响、要震、要闪的
 pub fn beats(layers: &Value, was: f32, now: f32) -> Vec<&Value> {
     layers

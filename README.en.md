@@ -4,6 +4,8 @@
 
 **Say what you want to play. A troupe of AI agents builds the stage and performs it with you, live.**
 
+▶ **Watch it first**: [a full 7-minute session on Bilibili](https://www.bilibili.com/video/BV1y5SJzMEvY) (in Chinese), improvised live by the AI troupe.
+
 Soap opera, one episode at a time, except you're in it. The Chinese name, 草台班子 (*caotai banzi*), is a makeshift travelling theatre troupe.
 
 ![The director in front of a closed curtain](docs/images/opening.png)

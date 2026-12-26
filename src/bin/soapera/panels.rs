@@ -128,7 +128,7 @@ pub(super) fn panels(
 ) {
     let g = &mut *g;
     let (rows, rev) = {
-        let w = g.core.w.lock();
+        let mut w = g.core.w.lock();
         // 用得上的画先备好
         for n in w
             .panels
@@ -152,7 +152,11 @@ pub(super) fn panels(
                 });
             }
         }
-        ([side(&w, false), side(&w, true)], w.rev)
+        // 血条跟着挨打的那一下掉
+        g.show.flip(&mut w);
+        let rows = [side(&w, false), side(&w, true)];
+        g.show.flip(&mut w);
+        (rows, w.rev)
     };
     let open = g.show.open > 0.95;
     for (e, p, mut v) in &mut q {

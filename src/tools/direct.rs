@@ -1,10 +1,40 @@
 //! 导演的 tools：改账本、管演员、放效果、定节奏。
 use super::*;
 
+/// 导演手里的账本。合上的时候看看改了什么，报给画面，跟台词、特效排着队演
+struct Held<'a> {
+    w: parking_lot::MutexGuard<'a, World>,
+    was: (std::collections::BTreeMap<String, crate::world::Thing>, String, (bool, bool)),
+}
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let (things, tune, shut) = std::mem::take(&mut self.was);
+        let w = &mut *self.w;
+        if w.fx.last().is_some_and(|f| f.kind == "清台") {
+            return;
+        }
+        w.changed(things);
+        if w.tune != tune {
+            w.cue("曲", "", &tune, "");
+        }
+        if (w.curtain, w.ended) != shut {
+            let to = if w.ended {
+                "落"
+            } else if w.curtain {
+                "合"
+            } else {
+                "开"
+            };
+            w.cue("幕", "", to, "");
+        }
+    }
+}
+
 pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
     let early = core.q.lock().early;
-    let mut g = core.w.lock();
-    let w = &mut *g;
+    let w = core.w.lock();
+    let mut held = Held { was: (w.things.clone(), w.tune.clone(), (w.curtain, w.ended)), w };
+    let w = &mut *held.w;
     let me = st(a, "name").to_string();
     match name {
         "set" => {
@@ -170,7 +200,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 match r {
                     Ok(p) => {
                         if a["force"] == true {
-                            w.fx.push(["挪".into(), me.clone(), String::new(), String::new()]);
+                            w.cue("挪", &me, "", "");
                         }
                         let t = w.things.get_mut(&me).unwrap();
                         (t.pos, t.at) = (p, at);
@@ -268,7 +298,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 w.remember(&me, m);
             }
             w.note("剧组", "导演", "", "", &format!("加了演员{me}"), false);
-            drop(g);
+            drop(held);
             core.paint(&me, "");
             if !player {
                 core.voice(&me, "");
@@ -311,7 +341,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
             }
             let d = w.describe(&me, true);
             w.note("账本", "", "", "", &format!("改了演员{me}"), true);
-            drop(g);
+            drop(held);
             if redraw {
                 core.paint(&me, "长相改了，照新的重画");
             }
@@ -337,7 +367,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
             w.note("剧组", "导演", "", "", &format!("删了演员{me}"), true);
             let body = a["body"] == true;
             core.halt_if(w, |who, what| who == me || (!body && who == "道具组" && what == me));
-            drop(g);
+            drop(held);
             core.unqueue(&me);
             text("删掉了")
         }
@@ -367,7 +397,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 }
             }
             w.note("剧组", "导演", &who, "", &format!("叫{who}：{t}"), true);
-            drop(g);
+            drop(held);
             core.ask(&who, &t);
             text(format!("叫了{who}"))
         }
@@ -490,12 +520,12 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                     w.asked.push([t.into(), at.into(), to.into()]);
                     w.note("特效", at, to, "", t, true);
                     let (t, at) = (t.to_string(), at.to_string());
-                    drop(g);
+                    drop(held);
                     if new && !core.claim(&at, &t, &job) {
                         core.conjure(&t, &job);
                     }
                     return text(
-                        "当场做，几秒钟，做好自己就放出来。你后面写的话会等它放完再说，接着往下导就行，不用等",
+                        "当场做，几秒钟，做好自己就放出来。你后面写的震、音效、挨打、倒下、旁白，都会等它打中了再来，接着往下导就行，不用等",
                     );
                 };
                 let hang = around.is_some();
@@ -612,14 +642,14 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 if f.is_some() {
                     *f = Some(file);
                 }
-                w.fx.push(["清台".into(), String::new(), w.log.len().to_string(), String::new()]);
+                w.cue("清台", "", "", "");
                 return text(if k == "清台" {
                     "台子清空了"
                 } else {
                     "搬回来了，用 look 看看演到哪了，再拉幕"
                 });
             }
-            w.fx.push([k.clone(), st(a, "at").into(), st(a, "text").into(), st(a, "color").into()]);
+            w.cue(&k, st(a, "at"), st(a, "text"), st(a, "color"));
             w.note("画面", "", "", "", format!("{k} {} {}", st(a, "at"), st(a, "text")).trim(), false);
             text(said)
         }

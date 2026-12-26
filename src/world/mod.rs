@@ -199,6 +199,18 @@ pub struct Line {
     #[serde(default)]
     pub tone: String,
 }
+/// 要画面去做的一下。账本变了也算一下：画面照先后一样样演，没演到的，看上去还是原先的样子
+#[derive(Clone, Default)]
+pub struct Fx {
+    /// 排在经过的第几条后头
+    pub after: usize,
+    pub kind: String,
+    pub at: String,
+    pub text: String,
+    pub color: String,
+    /// 账本变了的，原先什么样；原先没有就空着
+    pub old: Option<Thing>,
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Alarm {
     pub at: f64,
@@ -246,7 +258,7 @@ pub struct World {
     pub jobs: Vec<(String, bool)>,
     /// 等着画面去做的效果：哪种、在哪、什么字、什么颜色
     #[serde(skip)]
-    pub fx: Vec<[String; 4]>,
+    pub fx: Vec<Fx>,
     /// 正在现场做的招：哪种、谁放的、打向谁
     #[serde(skip)]
     pub asked: Vec<[String; 3]>,
@@ -393,6 +405,28 @@ impl World {
     }
     pub fn layout(&self, place: &str) -> Option<&Layout> {
         self.art.get(place)?.layout.as_ref()
+    }
+    pub fn cue(&mut self, kind: &str, at: &str, text: &str, color: &str) {
+        let [kind, at, text, color] = [kind, at, text, color].map(String::from);
+        self.fx.push(Fx { after: self.log.len(), kind, at, text, color, old: None });
+    }
+    /// 跟原先比，看得出来的变化一样样报给画面
+    pub fn changed(&mut self, old: BTreeMap<String, Thing>) {
+        let look = |t: &Thing| {
+            let a = t.actor.as_ref().map(|a| (a.player, a.size));
+            (
+                (t.place.clone(), t.pos, t.holder.clone(), t.turn, t.lean, t.front, a),
+                (t.down, t.body, t.hand, t.within, t.over, t.hidden, t.props.clone()),
+            )
+        };
+        let mut names: Vec<String> = old.keys().filter(|n| !self.things.contains_key(*n)).cloned().collect();
+        names
+            .extend(self.things.iter().filter(|(n, t)| old.get(*n).map(look) != Some(look(t))).map(|(n, _)| n.clone()));
+        let mut old = old;
+        for n in names {
+            self.cue("账", &n, "", "");
+            self.fx.last_mut().unwrap().old = old.remove(&n);
+        }
     }
     pub fn job(&mut self, what: &str) {
         self.jobs.retain(|j| j.0 != what);

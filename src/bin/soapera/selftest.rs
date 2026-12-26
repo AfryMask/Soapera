@@ -133,8 +133,7 @@ fn act(g: &mut Game, what: &str, arg: &str) {
         }),
         "走" => {
             let d = soapera::world::WAYS.iter().find(|w| w.0 == arg).map_or([0, 1], |w| w.1);
-            g.core.turn(d);
-            g.core.step(d, |q| g.show.taken(q));
+            input::walk(g, d);
         }
         // 改:{"name":"阿满","at":[3,4]}，替导演用一个 tool；"_" 写 tool 的名字，不写就是 set。里头别用分号
         "改" => {

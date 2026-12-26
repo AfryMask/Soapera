@@ -444,8 +444,7 @@ impl Core {
         self.cv.notify_all();
     }
     /// 玩家按了方向：身子先转过去，前头堵着走不动也转
-    pub fn turn(&self, d: [i32; 2]) {
-        let mut w = self.w.lock();
+    pub fn turn(&self, w: &mut World, d: [i32; 2]) {
         let Some(me) = w.player() else { return };
         let t = &w.things[&me];
         if !t.down && (t.holder.is_empty() || w.actor(&t.holder).is_none()) {
@@ -454,8 +453,7 @@ impl Core {
         }
     }
     /// 玩家走一步。走上跟别处同名的地方，就到了那一处
-    pub fn step(&self, d: [i32; 2], taken: impl Fn([i32; 2]) -> bool) -> bool {
-        let mut w = self.w.lock();
+    pub fn step(&self, w: &mut World, d: [i32; 2], taken: impl Fn([i32; 2]) -> bool) -> bool {
         let Some(me) = w.player() else { return false };
         self.q.lock().player = Instant::now();
         // 坐着东西的，一迈脚就下来了；在人身上、在什么里面，得等人放
@@ -488,8 +486,6 @@ impl Core {
             // 别正好落在回去的那一格上
             w.things.get_mut(&me).unwrap().pos = pos;
             w.note("账本", &me, "", &to, &format!("从{from}到了{to}"), true);
-            drop(w);
-            self.q.lock().player = Instant::now();
             self.wake(format!("玩家（{me}）从{from}走到了{to}"));
         }
         true

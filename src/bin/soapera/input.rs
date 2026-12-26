@@ -108,8 +108,7 @@ pub(super) fn keys(
             if g.held.0 != *d {
                 g.held = (*d, now);
             }
-            g.core.turn(*d);
-            if g.show.arrived() && g.core.step(*d, |q| g.show.taken(q)) {
+            if walk(g, *d) {
                 g.held.1 = now;
             }
         }
@@ -165,4 +164,21 @@ pub(super) fn logic(mut g: ResMut<Game>, time: Res<Time<Real>>) {
         g.mode(Mode::Off);
     }
     g.since = if shut { 0.0 } else { g.since + time.delta_secs() };
+}
+/// 转过去，能迈就迈一步。照画面上这会儿的样子走，还没演到的不算
+pub(super) fn walk(g: &mut Game, d: [i32; 2]) -> bool {
+    let mut w = g.core.w.lock();
+    let Some(me) = w.player() else { return false };
+    let at = |w: &soapera::world::World| (w.things[&me].place.clone(), w.things[&me].pos);
+    g.core.turn(&mut w, d);
+    g.show.flip(&mut w);
+    let ok = w.things.contains_key(&me) && {
+        g.core.turn(&mut w, d);
+        let from = at(&w);
+        let ok = g.show.arrived() && g.core.step(&mut w, d, |q| g.show.taken(q));
+        g.show.follow(&me, &from, &at(&w));
+        ok
+    };
+    g.show.flip(&mut w);
+    ok
 }
