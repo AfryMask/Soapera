@@ -27,6 +27,11 @@ pub(super) fn picture(
                 (t.face, t.turn) = (f, None);
             }
         }
+        for (n, at) in std::mem::take(&mut g.show.fell) {
+            if let Some(t) = book.things.get_mut(&n) {
+                t.pos = Some(at);
+            }
+        }
         for (n, at, by) in std::mem::take(&mut g.show.stuck) {
             if let Some(t) = book.things.get_mut(&n) {
                 t.pos = Some(at);

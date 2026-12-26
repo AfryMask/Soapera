@@ -184,7 +184,7 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
                 let r = r.and_then(|p| {
                     let from = old
                         .as_ref()
-                        .filter(|o| o.actor.is_some() && a["force"] != true)
+                        .filter(|o| o.actor.is_some() && a["force"] != true && !t.down)
                         .and_then(|o| Some((o.place.clone(), o.pos?)));
                     let who = match (from, p) {
                         (Some((at, q)), Some(p)) if at == t.place => w.blocked(&at, q, p, &me),
@@ -338,6 +338,10 @@ pub(super) fn direct(core: &Core, name: &str, a: &Value) -> Out {
             }
             if !st(a, "remember").is_empty() {
                 w.remember(&me, st(a, "remember"));
+            }
+            // 不归他自己演了：死了、昏了，手上正想着的、排着的都不算
+            if a["active"] == false {
+                core.halt_if(w, |who, _| who == me);
             }
             let d = w.describe(&me, true);
             w.note("账本", "", "", "", &format!("改了演员{me}"), true);

@@ -223,6 +223,8 @@ pub struct Show {
     queue: Vec<String>,
     /// 走到半道被堵住的：谁、停在哪一格、被谁堵的
     pub stuck: Vec<(String, [i32; 2], String)>,
+    /// 走到半道倒下的：谁、倒在哪一格
+    pub fell: Vec<(String, [i32; 2])>,
     /// 谁转了身，朝哪边
     pub turned: Vec<(String, [i32; 2])>,
     pub card: Option<(String, f32)>,
@@ -438,6 +440,7 @@ impl Show {
         // 盖着的那些，画面上走到哪儿、朝哪边都不算数
         let old = |n: &String| self.cues.iter().filter_map(|c| c.fx.as_ref()).any(|f| f.kind == "账" && f.at == *n);
         self.stuck.retain(|x| !old(&x.0));
+        self.fell.retain(|x| !old(&x.0));
         self.turned.retain(|x| !old(&x.0));
     }
 
@@ -944,6 +947,15 @@ impl Show {
                 // 刚从别人身上下来
                 let way = w.path(&place, [m.x.round() as i32, m.y.round() as i32], p, &cells, &n);
                 (m.goal, m.path) = (p, if way.is_empty() { vec![p] } else { way });
+            }
+            // 倒了的不会自己走：走到半道就倒在当地；一边倒一边换了地方，是被打飞的
+            if w.things[&n].down && m.fling.is_none() {
+                if m.goal != p {
+                    m.fling = Some([m.x, m.y, 0.0, 0.0]);
+                } else if !m.path.is_empty() {
+                    m.path.clear();
+                    self.fell.push((n.clone(), [m.x.round() as i32, m.y.round() as i32]));
+                }
             }
             // 被打飞的：直直飞过去，落地
             if let Some([fx, fy, u, _]) = m.fling {
