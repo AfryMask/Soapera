@@ -676,16 +676,17 @@ impl Show {
                 tint: WHITE,
                 spin: 0.0,
             });
-            // 挤在一起写不下的名字就不写了
-            let half = n.chars().count() as f32 * FONT / 2.0 / self.z + 1.0;
-            let at = (x - half, x + half, y as f32);
-            if names.iter().any(|o| o.2 == at.2 && o.0 < at.1 && at.0 < o.1) {
-                continue;
+            // 挤在一起的名字往上错一行，一个都不藏
+            let half = n.chars().count() as f32 * FONT / 2.0 / self.k + 1.0;
+            let row = 22.0 / self.k;
+            let mut up = y as f32 - 24.0 * w.big(n) as f32 - 1.0;
+            while names.iter().any(|o| (o.2 - up).abs() < row - 0.1 && o.0 < x + half && x - half < o.1) {
+                up -= row;
             }
-            names.push(at);
+            names.push((x - half, x + half, up));
             self.labels.push(Label {
                 x,
-                y: y as f32 - 24.0 * w.big(n) as f32 - 1.0,
+                y: up,
                 text: n.clone(),
                 side: Side::Up,
                 kind: Kind::Name,
@@ -1210,12 +1211,17 @@ impl Show {
             let color = Some(HUES[self.hue(&n)].1);
             self.labels.push(Label { x: mid / k, y: low / k, text, side: Side::Up, kind: Kind::Bubble, color, name });
         }
-        for (i, (n, x, head, _)) in heads.iter().enumerate().filter(|(i, _)| !speak.contains(i)) {
-            let _ = i;
+        // 写好的名字占着哪儿：左、上、右、下
+        let mut names: Vec<[f32; 4]> = vec![];
+        for (_, (n, x, head, foot)) in heads.iter().enumerate().filter(|(i, _)| !speak.contains(i)) {
             if w.inner(n) && self.men[n].path.is_empty() {
                 continue;
             }
-            let (x, y) = (x - cx, head - 1.0 - cy);
+            let (x, mut y) = (x - cx, head - 1.0 - cy);
+            // 人贴着画面上边，头顶没地方了，名字也留在画面里
+            if (foot - cy) * k > 12.0 {
+                y = y.max(24.0 / k);
+            }
             if y > tall as f32 {
                 continue; // 人在舞台后头，名字也别露出来
             }
@@ -1223,6 +1229,12 @@ impl Show {
             if full.iter().any(|f| hit(f, &[x * k - half, y * k - 22.0, x * k + half, y * k])) {
                 continue; // 气泡压着的名字就不写了
             }
+            // 挨得近，名字压上了就往上错一行；上头没地方就往下错
+            let spot = |y: f32| [x * k - half - 5.0, y * k - 21.0, x * k + half + 5.0, y * k];
+            let clear = |y: f32| y * k >= 22.0 && !names.iter().any(|o| hit(o, &spot(y)));
+            let rows = [0.0, -1.0, -2.0, 1.0, 2.0, -3.0, 3.0];
+            y = rows.iter().map(|r| y + r * 22.0 / k).find(|y| clear(*y)).unwrap_or(y);
+            names.push(spot(y));
             let color = if w.things[n].actor.is_some() { Some(HUES[self.hue(n)].0) } else { None };
             self.labels.push(Label {
                 x,
