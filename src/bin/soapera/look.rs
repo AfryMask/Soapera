@@ -1,0 +1,1413 @@
+//! 照账本算出每样东西该画在哪：地图和人交给显卡平滑地移，幕布和舞台画在自己的画布上，再加上要写的字摆在哪。
+use soapera::{
+    art::{Canvas, FLOOR, Kit, TALL, curtain, floor},
+    magic,
+    sound::{Clip, DIRECTOR, Sound},
+    world::World,
+};
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    /// 正中在上
+    Up,
+    /// 左边对齐，在上
+    Left,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Name,
+    Bubble,
+    Float,
+}
+/// 地图上的一张画。x、y 是左上角，单位是地图上的像素，可以带小数
+pub struct Pic {
+    pub key: String,
+    pub frame: usize,
+    pub x: f32,
+    pub y: f32,
+    pub flip: bool,
+    pub tint: [u8; 3],
+    /// 绕着正中转多少度，顺着钟走
+    pub spin: f32,
+}
+pub struct Label {
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    pub side: Side,
+    pub kind: Kind,
+    pub color: Option<[u8; 3]>,
+    /// 气泡第一行写谁说的
+    pub name: String,
+}
+/// 说过的一句，记录里翻得到
+#[derive(Clone, PartialEq)]
+pub struct Past {
+    pub who: String,
+    pub to: String,
+    pub text: String,
+    pub kind: &'static str,
+}
+pub const FONT: f32 = 18.0;
+/// 气泡最宽多少，字离边多远
+pub const WIDE: f32 = 380.0;
+pub const PAD: (f32, f32) = (12.0, 7.0);
+/// 对话记录有多宽
+pub const DRAWER: f32 = 400.0;
+/// 每个人一种颜色：深底上用前一个，气泡里用后一个
+pub const HUES: [([u8; 3], [u8; 3]); 8] = [
+    ([240, 206, 120], [146, 92, 10]),
+    ([126, 200, 240], [20, 92, 150]),
+    ([246, 150, 140], [176, 44, 44]),
+    ([150, 220, 140], [36, 112, 48]),
+    ([214, 168, 246], [112, 52, 158]),
+    ([250, 176, 104], [170, 78, 14]),
+    ([124, 222, 206], [10, 108, 102]),
+    ([246, 160, 206], [166, 36, 104]),
+];
+/// 一个气泡大概占多大
+fn bubble(name: &str, text: &str) -> (f32, f32) {
+    let wide = |s: &str| s.chars().map(|c| if c.is_ascii() { FONT / 2.0 } else { FONT }).sum::<f32>();
+    let most = WIDE - 2.0 * PAD.0 - 6.0;
+    let rows: f32 = text.lines().map(|l| (wide(l) / (most - FONT)).ceil().max(1.0)).sum::<f32>().max(1.0);
+    let w = if rows > 1.0 { most } else { wide(text) }.max(wide(name));
+    (w + 2.0 * PAD.0 + 6.0, (rows + if name.is_empty() { 0.0 } else { 1.0 }) * FONT * 1.2 + 2.0 * PAD.1 + 6.0)
+}
+/// 走到 (x, y) 的人压没压着 q 这一格
+fn over(x: f32, y: f32, q: [i32; 2]) -> bool {
+    (x - q[0] as f32).abs() < 0.75 && (y - q[1] as f32).abs() < 0.75
+}
+/// 这个人站着、正要踩进去的格子，跟要去 q 的人撞不撞。两边各占几列
+fn clash(x: f32, y: f32, into: [i32; 2], his: &[i32], q: [i32; 2], mine: &[i32]) -> bool {
+    his.iter().any(|h| {
+        mine.iter().any(|d| {
+            let q = [q[0] + d - h, q[1]];
+            over(x, y, q) || into == q
+        })
+    })
+}
+fn hit(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+/// 路走完了，最后一下是凑上去、跳进去
+const HOP: [i32; 2] = [-9, -9];
+struct Walker {
+    /// 前面有人，站着等了多久
+    wait: f32,
+    /// 是个看得见的人
+    man: bool,
+    /// 上场以后转过身没有
+    met: bool,
+    place: String,
+    x: f32,
+    y: f32,
+    goal: [i32; 2],
+    path: Vec<[i32; 2]>,
+    /// 朝着左边。正对着、背对着的时候，管右手在哪边
+    flip: bool,
+    /// 脸朝哪边，没转过身是 [0,0]
+    face: [i32; 2],
+    /// 导演挪着他走，不是玩家自己按的
+    led: bool,
+    /// 倒了几成：0 站着，1 躺平
+    fall: f32,
+    /// 脚底下占哪几列
+    feet: &'static [i32],
+    /// 正被打飞：从哪儿飞起、飞了几成、要飞多远
+    fling: Option<[f32; 4]>,
+}
+impl Walker {
+    fn turn(&mut self, f: [i32; 2]) {
+        if f != [0, 0] {
+            (self.face, self.flip) = (f, f[0] < 0 || f[1] > 0);
+        }
+    }
+    /// 朝着那一头：横着差得多就侧过去
+    fn toward(&mut self, dx: f32, dy: f32, side: bool) {
+        self.turn(if side { [if dx < 0.0 { -1 } else { 1 }, 0] } else { [0, if dy < 0.0 { -1 } else { 1 }] });
+    }
+    fn lie(&mut self, down: bool, dt: f32) {
+        self.fall = (self.fall + if down { dt / 0.28 } else { -dt / 0.4 }).clamp(0.0, 1.0);
+    }
+    /// 正往哪一格迈脚：已经迈出去的，那一格就算他的
+    fn into(&self) -> [i32; 2] {
+        let at = [self.x.round() as i32, self.y.round() as i32];
+        self.path
+            .first()
+            .copied()
+            .filter(|q| (q[0] as f32 - self.x).abs() + (q[1] as f32 - self.y).abs() < 0.98)
+            .unwrap_or(at)
+    }
+}
+/// 人已经不在这儿了
+const GONE: [i32; 2] = [-9, -9];
+/// 排着队要说的一句：话音做好了，气泡和声音一起出来
+struct Cue {
+    kind: &'static str,
+    who: String,
+    text: String,
+    tone: String,
+    /// 取货的号
+    key: Option<String>,
+    /// 轮到它以后等了多久
+    wait: f32,
+    /// 只出字不出声
+    mute: bool,
+    to: String,
+}
+struct Say {
+    to: String,
+    text: String,
+    born: f32,
+    till: f32,
+}
+#[derive(Default)]
+pub struct Show {
+    pub k: f32,
+    /// 台面有多宽
+    pub vw: i32,
+    /// 幕拉开多少
+    pub open: f32,
+    /// 拉开过幕没有
+    pub seen: bool,
+    /// 导演在幕前站着：还没开演，或者落幕了
+    pub front: bool,
+    pub dir: (i32, i32),
+    /// 舞台现在多高
+    pub stage: i32,
+    pub labels: Vec<Label>,
+    /// 前头这么多个字是戏里的（名字、气泡、飘字），幕没拉开就在幕后头
+    pub behind: usize,
+    /// 从后往前一张张叠
+    pub pics: Vec<Pic>,
+    /// 舞台上站的演员，叠在画布上面
+    pub cast: Vec<Pic>,
+    /// 镜头左上角在地图的哪儿
+    pub cam: (f32, f32),
+    /// 镜头带着谁，为他挪开了多少
+    focus: Option<String>,
+    pan: (f32, f32),
+    /// 特效画在这张上，左上角在地图的哪儿
+    pub glow: Option<(Canvas, i32, i32)>,
+    /// 正在放的特效：哪种、谁放的、打向谁、放了几秒
+    casts: Vec<(String, String, String, f32)>,
+    /// 招还在现场做，谁先聚着气
+    charge: Option<String>,
+    /// 有东西在动，画勤一点
+    pub lively: bool,
+    pub jobs: String,
+    /// 曲子是谁写的，单写一行，点了能去它的网站
+    pub credit: String,
+    /// 哪种声音，最近什么时候还在做
+    making: HashMap<&'static str, f32>,
+    /// 台上站了几排
+    pub rows: usize,
+    /// 有人刚说的话跟导演的气泡压上了，导演的先收一收
+    yield_: bool,
+    /// 说过的话，从头到尾
+    pub past: Vec<Past>,
+    /// 谁先出场，颜色按这个排
+    folk: Vec<String>,
+    /// 站在舞台上的一排，先来的站前头
+    queue: Vec<String>,
+    /// 对话记录开着没有，现在拉出来多宽
+    pub drawer: bool,
+    /// 走到半道被堵住的：谁、停在哪一格、被谁堵的
+    pub stuck: Vec<(String, [i32; 2], String)>,
+    /// 谁转了身，朝哪边
+    pub turned: Vec<(String, [i32; 2])>,
+    pub side: f32,
+    pub card: Option<(String, f32)>,
+    t: f32,
+    dt: f32,
+    kit: Kit,
+    men: HashMap<String, Walker>,
+    said: HashMap<String, Say>,
+    pub sound: Option<std::sync::Arc<Sound>>,
+    cues: VecDeque<Cue>,
+    /// 这一句说到什么时候
+    until: f32,
+    /// 特效、音效最早什么时候能放：不用等上一句话说完，开口一秒后就行
+    free: f32,
+    /// 该出声的文件，画面那边拿去放
+    pub play: Vec<std::path::PathBuf>,
+    /// 立刻闭嘴
+    pub hush: bool,
+    greeted: bool,
+    read: Option<usize>,
+    shake: f32,
+    flash: f32,
+    dark: (f32, f32),
+    floats: Vec<(String, String, [u8; 3], f32)>,
+    sparks: Vec<(f32, f32, f32, f32, f32, [u8; 3])>,
+    me: String,
+}
+
+/// 剧组进展。同一种活并成一行，说做到第几个、还差谁
+fn progress(jobs: &[(String, bool)], dots: &str) -> String {
+    let mut all: Vec<(&str, Vec<(&str, bool)>)> = vec![];
+    for (j, d) in jobs {
+        let (kind, who) = j.split_once('：').unwrap_or((j, ""));
+        match all.iter_mut().find(|a| a.0 == kind) {
+            Some(a) => a.1.push((who, *d)),
+            None => all.push((kind, vec![(who, *d)])),
+        }
+    }
+    let one = |(kind, v): &(&str, Vec<(&str, bool)>)| {
+        let (n, left) = (v.len(), v.iter().filter(|x| !x.1).map(|x| x.0).collect::<Vec<_>>());
+        let short = |s: &str| {
+            if s.chars().count() > 10 { s.chars().take(9).collect::<String>() + "…" } else { s.to_string() }
+        };
+        let who = if n == 1 { vec![v[0].0] } else { left.iter().copied().take(3).collect() }
+            .into_iter()
+            .map(short)
+            .collect::<Vec<_>>()
+            .join("、");
+        let mut s = format!("{} {kind}", if left.is_empty() { "●" } else { "○" });
+        if n > 1 {
+            s += &format!(" {}/{n}", n - left.len());
+        }
+        if !who.is_empty() {
+            s += &format!("：{who}{}", if left.len() > 3 { "…" } else { "" });
+        }
+        if !left.is_empty() {
+            s += dots;
+        }
+        s
+    };
+    all[all.len().saturating_sub(9)..].iter().map(one).collect::<Vec<_>>().join("\n")
+}
+
+fn hash(s: &str) -> u32 {
+    s.bytes().fold(7, |a, b| a.wrapping_mul(31).wrapping_add(b as u32))
+}
+
+impl Show {
+    pub fn with(sound: std::sync::Arc<Sound>) -> Self {
+        Show { sound: Some(sound), ..Default::default() }
+    }
+    /// 玩家的小人走到格子上了，可以迈下一步
+    pub fn arrived(&self) -> bool {
+        self.men.get(&self.me).is_none_or(|m| {
+            m.path.is_empty()
+                || (m.path.len() == 1 && (m.path[0][0] as f32 - m.x).abs() + (m.path[0][1] as f32 - m.y).abs() < 0.12)
+        })
+    }
+    /// 台上有人正说着，或者还有话没说
+    pub fn talking(&self) -> bool {
+        self.t < self.until || !self.cues.is_empty()
+    }
+    /// 这一格上正有人经过
+    pub fn taken(&self, q: [i32; 2]) -> bool {
+        let (place, feet) = self.men.get(&self.me).map_or(("", &[0][..]), |m| (m.place.as_str(), m.feet));
+        self.men.iter().any(|(n, m)| {
+            *n != self.me && m.man && m.fall < 0.5 && m.place == place && clash(m.x, m.y, m.into(), m.feet, q, feet)
+        })
+    }
+    /// 这个人用第几种颜色。玩家永远是金色
+    pub fn hue(&mut self, n: &str) -> usize {
+        if n == self.me {
+            return 0;
+        }
+        let i = self.folk.iter().position(|x| x == n).unwrap_or_else(|| {
+            self.folk.push(n.into());
+            self.folk.len() - 1
+        });
+        1 + i % (HUES.len() - 1)
+    }
+    /// 幕还在动
+    pub fn leaving(&self) -> bool {
+        self.open > 0.0
+    }
+    pub fn frame(&mut self, w: &mut World, c: &mut Canvas, dt: f32, busy: (bool, Option<String>)) {
+        if self.dark.0 == 0.0 {
+            self.dark = (1.0, 1.0);
+        }
+        self.t += dt;
+        self.dt = dt;
+        let t = self.t;
+        self.me = w.player().unwrap_or_default();
+        self.hear(w);
+        self.voices(w);
+        self.front = w.curtain && self.open <= 0.0 && (!self.seen || w.ended);
+        // 幕
+        let to = if w.curtain { 0.0 } else { 1.0 };
+        let was = self.open;
+        self.open += (to - self.open).clamp(-dt / 2.4, dt / 2.8);
+        self.seen |= !w.curtain;
+        let moving = (self.open - was).abs() > 1e-5;
+        let e = (self.open / 0.8).min(1.0);
+        self.stage = TALL - ((TALL - FLOOR) as f32 * e * e * (3.0 - 2.0 * e)).round() as i32;
+        self.vw = c.w;
+        let vw = self.vw;
+        let to = if self.drawer && self.open > 0.95 { DRAWER } else { 0.0 };
+        let was_side = self.side;
+        self.side += (to - self.side).clamp(-dt * 1800.0, dt * 1800.0);
+        self.labels.clear();
+        self.pics.clear();
+        self.cast.clear();
+        self.glow = None;
+        if self.open > 0.0 {
+            self.scene(w, c.h, dt, &busy.1);
+        }
+        self.behind = if self.open < 1.0 { self.labels.len() } else { 0 };
+        self.dark.0 += (self.dark.1 - self.dark.0).clamp(-dt, dt);
+        self.flash = (self.flash - dt * 2.2).max(0.0);
+        if self.flash > 0.0 {
+            c.veil([255, 250, 232], self.flash);
+        } else if self.dark.0 < 0.995 {
+            c.veil([0, 0, 0], 1.0 - self.dark.0);
+        }
+        self.shake = (self.shake - dt).max(0.0);
+        if self.shake > 0.0 {
+            let a = (self.shake * 7.0).min(4.0);
+            self.cam.0 += (t * 61.0).sin() * a;
+            self.cam.1 += (t * 47.0).cos() * a * 0.7;
+        }
+        self.lively = moving
+            || self.side != was_side
+            || self.shake > 0.0
+            || self.flash > 0.0
+            || !self.sparks.is_empty()
+            || !self.floats.is_empty()
+            || self.glow.is_some()
+            || self.men.values().any(|m| !m.path.is_empty() || m.fling.is_some() || (m.fall > 0.0 && m.fall < 1.0));
+
+        // 幕布，底下一直留着的台口，站在左边的导演
+        if self.open < 1.0 {
+            curtain(c, vw, self.open, if moving { 1.0 } else { 0.0 }, t, self.stage);
+        }
+        self.dir = (22, c.h - self.stage + ((self.stage - 4) as f32 * 0.86) as i32);
+        floor(c, vw, self.dir.0, self.stage);
+        if self.front && !w.jobs.is_empty() {
+            self.lineup(w, c, vw, dt);
+        }
+        self.kit.director(c, self.dir.0, self.dir.1, t, busy.0, false);
+        self.speech(w, !busy.0 && busy.1.is_none());
+        (self.jobs, self.credit) = Default::default();
+        if self.front && !w.jobs.is_empty() {
+            let dots = ["", "·", "··", "···"][(t * 2.0) as usize % 4];
+            self.jobs = progress(&w.jobs, dots);
+            // 声音是拿什么做的，只在搭台的时候写。声音是一条一条做的，歇了几秒才算做完，免得来回跳
+            let mut by = |any: bool, mark: &'static str, what: &str, who: &str| {
+                let on = self.sound.as_ref().filter(|_| any)?.making(mark)?;
+                let last = self.making.entry(mark).or_insert(t);
+                if on {
+                    *last = t;
+                }
+                Some(format!("{} 正在用 {who} 生成{what}", if t - *last < 4.0 { "○" } else { "●" }))
+            };
+            let lines = [
+                by(!w.voices.is_empty(), "声", "配音", "VoxCPM2"),
+                by(!w.noises.is_empty(), "响", "音效", "Stable Audio 3"),
+            ];
+            self.credit = by(!w.tunes.is_empty(), "曲", "配乐", "ACE Music").unwrap_or_default();
+            for l in lines.into_iter().flatten() {
+                self.jobs += &format!("\n{l}");
+            }
+        }
+        if self.card.as_ref().is_some_and(|c| self.t > c.1 + 2.4) {
+            self.card = None;
+        }
+    }
+
+    /// 账本上新添的事，变成气泡、旁白、效果
+    fn hear(&mut self, w: &mut World) {
+        let t = self.t;
+        for [k, at, text, color] in std::mem::take(&mut w.fx) {
+            let col = u32::from_str_radix(color.trim_start_matches('#'), 16)
+                .ok()
+                .filter(|_| color.len() == 7)
+                .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+            match k.as_str() {
+                "震" => self.shake = 0.7,
+                "闪" => self.flash = 0.85,
+                "变暗" => self.dark.1 = 0.42,
+                "变亮" => self.dark.1 = 1.0,
+                "飘字" => self.floats.push((at, text, col.unwrap_or([255, 226, 140]), t)),
+                "动画" => {
+                    if let Some(m) = w.pos_of(&at) {
+                        for i in 0..26 {
+                            let a = i as f32 * 0.61;
+                            self.sparks.push((
+                                m[0] as f32 * 16.0 + 8.0,
+                                m[1] as f32 * 16.0 + 4.0,
+                                a.cos() * (14.0 + (i % 5) as f32 * 7.0),
+                                a.sin() * (14.0 + (i % 4) as f32 * 7.0) - 14.0,
+                                t,
+                                col.unwrap_or([255, 200, 96]),
+                            ));
+                        }
+                    }
+                }
+                "挪" => match self.men.get_mut(&at) {
+                    Some(m) if m.goal[0] >= 0 && w.things.get(&at).is_some_and(|t| t.place == m.place) => {
+                        m.fling = Some([m.x, m.y, 0.0, 0.0])
+                    }
+                    _ => drop(self.men.remove(&at)),
+                },
+                "拉幕" => {
+                    self.dark = (1.0, 1.0);
+                    if !text.is_empty() {
+                        self.card = Some((text, t + 2.0));
+                    }
+                }
+                "清台" => {
+                    self.seen = false;
+                    self.men.clear();
+                    self.said.clear();
+                    self.cues.clear();
+                    self.casts.clear();
+                    (self.until, self.free, self.hush) = (0.0, 0.0, true);
+                    self.read = text.parse().ok();
+                    self.folk.clear();
+                    self.queue.clear();
+                    self.past = w.log[..self.read.unwrap_or(0).min(w.log.len())].iter().filter_map(past).collect();
+                }
+                _ => {}
+            }
+        }
+        // 翻开存档时，以前的不再说一遍，记录里还留着
+        let from = match self.read {
+            Some(n) => n,
+            None => {
+                let n = if w.log.len() > 12 { w.log.len() } else { 0 };
+                self.past = w.log[..n].iter().filter_map(past).collect();
+                n
+            }
+        };
+        let on = !w.no_voice && self.sound.as_ref().is_some_and(|s| s.on);
+        let cue = |kind, who: &str, to: &str, text: &str, tone: &str| Cue {
+            kind,
+            who: who.into(),
+            to: to.into(),
+            text: text.into(),
+            tone: tone.into(),
+            key: None,
+            wait: 0.0,
+            mute: false,
+        };
+        // 开场那句问话也念出来
+        if on && !self.greeted && w.log.is_empty() {
+            self.cues.push_back(cue("导演", "导演", "", "今天想来点什么节目？", ""));
+        }
+        self.greeted = true;
+        for l in &w.log[from.min(w.log.len())..] {
+            match l.kind.as_str() {
+                // 玩家自己的，说了就算
+                _ if !l.secret && (l.who == self.me || l.who == "玩家") => {
+                    self.past.extend(past(l));
+                    if l.kind == "说" {
+                        let n = l.text.chars().count() as f32;
+                        self.said.insert(
+                            l.who.clone(),
+                            Say { to: l.to.clone(), text: l.text.clone(), born: t, till: t + 2.0 + n * 0.12 },
+                        );
+                    }
+                }
+                "说" if !l.secret => self.cues.push_back(cue("说", &l.who, &l.to, &l.text, &l.tone)),
+                // 旁白也是导演说的，一张嘴
+                "导演" | "旁白" => self.cues.push_back(cue(
+                    if l.kind == "导演" { "导演" } else { "旁白" },
+                    "导演",
+                    "",
+                    &l.text,
+                    &l.tone,
+                )),
+                "画面" if l.text.starts_with("过了") => {
+                    self.cues.push_back(Cue { mute: true, ..cue("旁白", "导演", "", &l.text, "") })
+                }
+                "画面" => self.past.extend(past(l)),
+                "特效" => self.cues.push_back(cue("特效", &l.who, "", &l.text, &l.to)),
+                "音效" if self.sound.as_ref().is_some_and(|s| s.on) => {
+                    self.cues.push_back(cue("音效", &l.who, "", &l.text, &l.to))
+                }
+                _ => {}
+            }
+        }
+        self.read = Some(w.log.len());
+    }
+
+    /// 一句一句地说：上一句说完才轮到下一句；声音等太久、没做成，就光出字
+    fn voices(&mut self, w: &World) {
+        let Some(s) = self.sound.clone() else { return };
+        if w.no_voice && self.cues.iter().any(|c| c.kind != "音效" && c.kind != "特效") {
+            self.hush = true;
+        }
+        for c in &mut self.cues {
+            if c.key.is_none() && c.kind == "音效" {
+                c.key = w.noises.get(&c.text).and_then(|(d, t)| s.noise(d, *t));
+            } else if c.key.is_none() && c.kind != "特效" && !c.mute {
+                let card = if c.kind != "说" {
+                    Some((DIRECTOR.0, DIRECTOR.1))
+                } else {
+                    w.voices.get(&c.who).map(|v| (v[0].as_str(), v[1].as_str()))
+                };
+                if let Some((d, l)) = card {
+                    c.key = s.say(d, l, &c.tone, &c.text);
+                    c.mute = c.key.is_none();
+                }
+            }
+        }
+        let ready = |c: &Cue| c.kind == "导演" || self.open >= 0.9 || self.front;
+        s.left.store(
+            if self.cues.iter().all(ready) { self.cues.len() + (self.t < self.until) as usize } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.charge = None;
+        // 幕没拉开，戏里的话先不说
+        // 音效排到了就响，不占说话的工夫；没做好就等一小会儿，再不来就算了
+        while self.t >= self.free
+            && self.cues.front().is_some_and(|c| c.kind == "音效" || c.kind == "特效")
+            && (self.open >= 0.9 || self.front)
+        {
+            let c = self.cues.front_mut().unwrap();
+            c.wait += self.dt;
+            if c.kind == "特效" {
+                match w.magic.get(&c.text) {
+                    // 还没做好：先聚着气等，后头的话也等着
+                    None if c.wait < 40.0 && w.asked.iter().any(|a| a[0] == c.text) => {
+                        self.charge = Some(c.who.clone());
+                        return;
+                    }
+                    Some((_, None)) => {}
+                    // 没做成的算了；一直挂着的已经挂上了
+                    _ => {
+                        self.cues.pop_front();
+                        continue;
+                    }
+                }
+                let c = self.cues.pop_front().unwrap();
+                self.free = self.t + w.magic.get(&c.text).map_or(0.0, |m| magic::length(&m.0) * 0.6);
+                self.until = self.until.max(self.free);
+                self.casts.push((c.text, c.who, c.tone, 0.0));
+                return;
+            }
+            match c.key.as_ref().map(|k| s.get(k)) {
+                Some(Clip::Wait) if c.wait < 4.0 => return,
+                Some(Clip::Ready(f, _)) => self.play.push(f),
+                _ => {}
+            }
+            self.cues.pop_front();
+        }
+        let ready = |c: &Cue| c.kind == "导演" || self.open >= 0.9 || self.front;
+        s.left.store(
+            if self.cues.iter().all(ready) { self.cues.len() + (self.t < self.until) as usize } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if self.t < self.until || !self.cues.front().is_some_and(ready) {
+            return;
+        }
+        let c = self.cues.front_mut().unwrap();
+        c.wait += self.dt;
+        let got = c.key.as_ref().map(|k| s.get(k));
+        if s.on && !c.mute && !w.no_voice && c.wait < 9.0 && got.as_ref().is_none_or(|g| *g == Clip::Wait) {
+            return;
+        }
+        let c = self.cues.pop_front().unwrap();
+        let n = c.text.chars().count() as f32;
+        let secs = match got {
+            Some(Clip::Ready(f, secs)) if !w.no_voice => {
+                self.play.push(f);
+                secs
+            }
+            _ => 0.9 + n * 0.1,
+        };
+        self.until = self.t + secs + 0.2;
+        self.free = self.t + 1.0;
+        self.past.push(Past {
+            who: c.who.clone(),
+            to: c.to.clone(),
+            text: c.text.clone(),
+            kind: if c.kind == "说" { "说" } else { "导演" },
+        });
+        let till = self.until + 2.0;
+        self.said.insert(c.who, Say { to: c.to, text: c.text, born: self.t, till });
+    }
+
+    /// 画好的演员从右边走出来，在台上站一排
+    fn lineup(&mut self, w: &World, c: &mut Canvas, vw: i32, dt: f32) {
+        let place = w.place_of(&self.me);
+        let here: Vec<String> = w
+            .things
+            .iter()
+            .filter(|(n, t)| {
+                t.actor.is_some() && !t.hidden && w.art.contains_key(*n) && (w.place_of(n) == place || !self.seen)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        // 来了就占住自己的位子，后来的往后站
+        self.queue.retain(|n| here.contains(n));
+        for n in here {
+            if !self.queue.contains(&n) {
+                self.queue.push(n);
+            }
+        }
+        // 前排站满了站后排，后排错开半个身位；两排还不够就挤一挤
+        let n = self.queue.len().min(40);
+        // 左边让出导演和他的气泡
+        let left = 118;
+        let wide = vw - 14 - left;
+        let per = ((wide - 13) / 27 + 1).max(n.div_ceil(2) as i32).max(1);
+        let gap = ((wide - 13) as f32 / (per - 1).max(1) as f32).min(27.0);
+        self.rows = if n as i32 > per { 2 } else { 1 };
+        let mut names: Vec<(f32, f32, f32)> = vec![];
+        let men: Vec<(usize, String)> = self.queue.iter().take(n).cloned().enumerate().collect();
+        // 先画后排，前排盖在上面
+        let (front, back) = men.split_at(men.len().min(per as usize));
+        for (i, n) in back.iter().chain(front) {
+            let far = *i as i32 >= per;
+            let x = left as f32 + (*i as i32 % per) as f32 * gap + if far { gap / 2.0 } else { 0.0 };
+            let step = dt * 110.0;
+            let m = self.men.entry(format!("台:{n}")).or_insert(Walker {
+                wait: 0.0,
+                man: false,
+                met: false,
+                place: String::new(),
+                x: vw as f32 + 12.0,
+                y: 0.0,
+                goal: [0, 0],
+                path: vec![],
+                flip: false,
+                face: [0, 0],
+                led: false,
+                fall: 0.0,
+                fling: None,
+                feet: &[0],
+            });
+            let dx = x - m.x;
+            m.x += dx.clamp(-step, step);
+            self.lively |= dx.abs() > 0.01;
+            let x = m.x;
+            let y = c.h - self.stage + if far { 5 } else { 28 };
+            let (sw, sh) = size(w, n);
+            c.shadow(x as i32, y - 1, 6 * w.big(n));
+            self.cast.push(Pic {
+                key: n.clone(),
+                frame: 0,
+                x: x - sw / 2.0,
+                y: y as f32 - sh,
+                flip: dx > 0.01,
+                tint: WHITE,
+                spin: 0.0,
+            });
+            // 挤在一起写不下的名字就不写了
+            let half = n.chars().count() as f32 * FONT / 2.0 / self.k + 1.0;
+            let at = (x - half, x + half, y as f32);
+            if names.iter().any(|o| o.2 == at.2 && o.0 < at.1 && at.0 < o.1) {
+                continue;
+            }
+            names.push(at);
+            self.labels.push(Label {
+                x,
+                y: y as f32 - 24.0 * w.big(n) as f32 - 1.0,
+                text: n.clone(),
+                side: Side::Up,
+                kind: Kind::Name,
+                color: None,
+                name: String::new(),
+            });
+        }
+    }
+
+    fn scene(&mut self, w: &World, high: i32, dt: f32, busy: &Option<String>) {
+        let place = w.place_of(&self.me);
+        let Some(l) = w.layout(&place) else { return };
+        let (mw, mh) = (l.rows[0].chars().count() as i32 * 16, l.rows.len() as i32 * 16);
+        let t = self.t;
+        // 被删掉的、去了别处的不再占地方；位置留着，他身上没放完的特效还要用
+        for (n, m) in self.men.iter_mut().filter(|(n, m)| m.place == place && w.place_of(n) != place) {
+            if !n.starts_with("台:") {
+                (m.man, m.goal, m.path, m.fling) = (false, GONE, vec![], None);
+            }
+        }
+        // 人往该去的格子走
+        for n in w.inside(&place) {
+            let Some(p) = w.things[&n].pos else { continue };
+            let mine = n == self.me;
+            let man = w.things[&n].actor.is_some() && !w.things[&n].hidden;
+            // 别的人这会儿站在哪儿
+            let rest: Vec<(String, f32, f32, [i32; 2], &[i32])> = self
+                .men
+                .iter()
+                .filter(|(o, m)| {
+                    **o != n
+                        && m.man
+                        && m.place == place
+                        && w.things
+                            .get(*o)
+                            .is_some_and(|t| t.place == place && t.holder.is_empty() && !t.hidden && !t.down)
+                })
+                .map(|(o, m)| (o.clone(), m.x, m.y, m.into(), m.feet))
+                .collect();
+            let cells: Vec<[i32; 2]> = rest
+                .iter()
+                .flat_map(|r| {
+                    [[r.1.round() as i32, r.2.round() as i32], r.3]
+                        .into_iter()
+                        .flat_map(|c| r.4.iter().map(move |d| [c[0] + d, c[1]]))
+                })
+                .collect();
+            let m = self.men.entry(n.clone()).or_insert_with(|| Walker {
+                wait: 0.0,
+                man,
+                met: false,
+                place: String::new(),
+                x: p[0] as f32,
+                y: p[1] as f32,
+                goal: p,
+                path: vec![],
+                flip: false,
+                face: [0, 0],
+                led: false,
+                fall: if w.things[&n].down { 1.0 } else { 0.0 },
+                fling: None,
+                feet: &[0],
+            });
+            (m.man, m.feet) = (man, w.feet(&n));
+            m.lie(w.things[&n].down, dt);
+            if man && m.path.is_empty() {
+                m.led = false;
+                m.met |= w.things[&n].turn.is_some();
+                m.turn(w.things[&n].turn.unwrap_or(w.things[&n].face));
+            }
+            if m.place != place || m.goal == GONE || (w.things[&n].actor.is_none() && m.fling.is_none()) {
+                (m.place, m.x, m.y, m.goal, m.path) = (place.clone(), p[0] as f32, p[1] as f32, p, vec![]);
+            }
+            if m.goal[0] < 0 {
+                // 刚从别人身上下来
+                let way = w.path(&place, [m.x.round() as i32, m.y.round() as i32], p, &cells, &n);
+                (m.goal, m.path) = (p, if way.is_empty() { vec![p] } else { way });
+            }
+            // 被打飞的：直直飞过去，落地
+            if let Some([fx, fy, u, _]) = m.fling {
+                let (dx, dy) = (p[0] as f32 - fx, p[1] as f32 - fy);
+                let far = (dx * dx + dy * dy).sqrt();
+                let u = u + dt / (far / 15.0).clamp(0.12, 0.6);
+                (m.x, m.y, m.goal, m.path) = (fx + dx * u.min(1.0), fy + dy * u.min(1.0), p, vec![]);
+                m.fling = (u < 1.0).then_some([fx, fy, u, far]);
+                continue;
+            }
+            if m.goal != p {
+                let at = [m.x.round() as i32, m.y.round() as i32];
+                m.led = !mine || (p[0] - at[0]).abs() + (p[1] - at[1]).abs() > 1;
+                m.path = if !m.led {
+                    vec![p]
+                } else {
+                    let way = w.path(&place, at, p, &cells, &n);
+                    if way.is_empty() { w.path(&place, at, p, &[], &n) } else { way }
+                };
+                m.goal = p;
+                if m.path.is_empty() {
+                    (m.x, m.y) = (p[0] as f32, p[1] as f32);
+                }
+            }
+            let mut left = dt * if mine { 5.6 } else { 3.6 };
+            while let Some(&q) = m.path.first() {
+                let (dx, dy) = (q[0] as f32 - m.x, q[1] as f32 - m.y);
+                let far = dx.abs() + dy.abs();
+                // 要迈进的那一格上有人：先试着绕，绕不开就等，等不来就停在这儿
+                if !mine && far > 0.98 && !(q == p && w.things[&n].over) {
+                    if let Some(by) = rest.iter().find(|r| clash(r.1, r.2, r.3, r.4, q, w.feet(&n))) {
+                        let at = [m.x.round() as i32, m.y.round() as i32];
+                        let way = w.path(&place, at, p, &cells, &n);
+                        if !way.is_empty() && way.first() != Some(&q) {
+                            m.path = way;
+                            continue;
+                        }
+                        m.wait += dt;
+                        if m.wait > 1.2 {
+                            (m.wait, m.goal, m.path) = (0.0, at, vec![]);
+                            self.stuck.push((n.clone(), at, by.0.clone()));
+                        }
+                        break;
+                    }
+                    m.wait = 0.0;
+                }
+                if !m.led {
+                    m.turn(w.things[&n].face);
+                } else if far > 0.02 {
+                    m.toward(dx, dy, dx.abs() >= dy.abs());
+                }
+                if far <= left {
+                    (m.x, m.y) = (q[0] as f32, q[1] as f32);
+                    left -= far;
+                    m.path.remove(0);
+                    if left <= 0.0 {
+                        break;
+                    }
+                } else {
+                    m.x += dx / far * left;
+                    m.y += dy / far * left;
+                    break;
+                }
+            }
+        }
+        // 在别人身上的跟着那个人，先算底下的，再算上头的
+        let mut up: Vec<(Vec<String>, String)> =
+            w.present(&place).into_iter().map(|n| (w.under(&n), n)).filter(|(u, _)| !u.is_empty()).collect();
+        up.sort_by_key(|(u, _)| u.len());
+        // 谁叠在谁前面
+        let mut deep: HashMap<String, f32> = HashMap::new();
+        for (u, n) in &up {
+            let Some((x, y, flip, face)) =
+                self.men.get(&u[0]).filter(|b| b.place == place).map(|b| (b.x, b.y, b.flip, b.face))
+            else {
+                continue;
+            };
+            let ([mut dx, dy], mut front) = w.lean_of(n);
+            // 底下那个正对着、背对着：手里的朝下都在身前、朝上都在身后，背上的到正中去
+            let man = w.actor(&u[0]).is_some();
+            if man && face[1] != 0 && self.men[&u[0]].fall < 0.5 {
+                let hand = w.things[n].hand;
+                (dx, front) = (if hand { dx } else { 0 }, if hand { face[1] > 0 } else { front == (face[1] > 0) });
+            }
+            let [sx, sy] = w.shift(&u[0]).map(|v| v as f32 / 16.0);
+            let (x, y) = (x + sx, y + sy);
+            let (tx, ty) = (x + if flip { -dx } else { dx } as f32 / 16.0, y - dy as f32 / 16.0);
+            let d = deep.get(&u[0]).copied().unwrap_or(0.0);
+            deep.insert(n.clone(), d + dy as f32 / 16.0 + if front { 0.01 } else { -0.01 });
+            let m = self.men.entry(n.clone()).or_insert_with(|| Walker {
+                wait: 0.0,
+                man: false,
+                met: false,
+                place: place.clone(),
+                x: tx,
+                y: ty,
+                goal: [-1, -1],
+                path: vec![],
+                flip,
+                face: [0, 0],
+                led: false,
+                fall: 0.0,
+                fling: None,
+                feet: &[0],
+            });
+            m.man = false;
+            m.lie(w.things[n].down, dt);
+            // 坐着东西的自己转；在人身上的跟着那个人
+            let face = if man { face } else { w.things[n].turn.unwrap_or(w.things[n].face) };
+            let settle = |m: &mut Walker| {
+                m.flip = flip;
+                m.face = [0, 0];
+                m.turn(face);
+            };
+            let (gx, gy) = (tx - m.x, ty - m.y);
+            if m.place != place || m.goal == [-1, -1] {
+                (m.x, m.y, m.goal, m.path) = (tx, ty, [-1, -1], vec![]);
+                settle(m);
+                m.place = place.clone();
+                continue;
+            }
+            // 先走到跟前，再凑过去、爬上去、跳进去，之后就贴着走
+            if m.goal != [-2, -2] {
+                let to = w.pos_of(n).filter(|_| w.things[n].actor.is_some());
+                let at = [m.x.round() as i32, m.y.round() as i32];
+                let mut way = to.map_or(vec![], |b| {
+                    w.path(
+                        &place,
+                        at,
+                        b,
+                        &w.present(&place)
+                            .iter()
+                            .filter(|o| *o != n && w.actor(o).is_some())
+                            .flat_map(|o| w.cells_of(o))
+                            .collect::<Vec<_>>(),
+                        n,
+                    )
+                });
+                way.pop();
+                way.push(HOP);
+                (m.goal, m.path) = ([-2, -2], way);
+            }
+            let q = m.path[0];
+            let (dx, dy, left) = if q == HOP {
+                (gx, gy, dt * 6.0)
+            } else {
+                (q[0] as f32 - m.x, q[1] as f32 - m.y, dt * if *n == self.me { 5.6 } else { 3.6 })
+            };
+            let gone = (dx * dx + dy * dy).sqrt();
+            if gone > 0.1 {
+                m.toward(dx, dy, dx.abs() >= dy.abs());
+            }
+            if gone > left {
+                (m.x, m.y) = (m.x + dx / gone * left, m.y + dy / gone * left);
+            } else if q == HOP {
+                (m.x, m.y, m.goal, m.path) = (tx, ty, [-1, -1], vec![]);
+                settle(m);
+            } else {
+                (m.x, m.y) = (q[0] as f32, q[1] as f32);
+                m.path.remove(0);
+            }
+        }
+        // 说话的时候转过去，对着他说的那个人；站着没动过的，先对着玩家
+        let eyes: Vec<(String, f32, f32)> = self
+            .men
+            .iter()
+            .filter(|(n, m)| {
+                m.place == place
+                    && m.path.is_empty()
+                    && **n != self.me
+                    && w.things.get(*n).is_some_and(|t| t.actor.is_some() && t.holder.is_empty() && !t.down)
+            })
+            .filter_map(|(n, m)| {
+                let to = self
+                    .said
+                    .get(n)
+                    .filter(|s| t < s.till && !s.to.is_empty())
+                    .map(|s| &s.to)
+                    .or((!m.met).then_some(&self.me))?;
+                let o = self.men.get(to).filter(|o| o.place == place)?;
+                Some((n.clone(), o.x - m.x, o.y - m.y))
+            })
+            .collect();
+        for (n, dx, dy) in eyes {
+            let m = self.men.get_mut(&n).unwrap();
+            m.met = true;
+            if dx.abs() + dy.abs() > 0.3 {
+                m.toward(dx, dy, dx.abs() > 0.9);
+            }
+        }
+        // 转成什么样，记回账本：导演看得见，存下来再开也还是这样
+        self.turned = self
+            .men
+            .iter()
+            .filter(|(n, m)| {
+                m.place == place
+                    && m.path.is_empty()
+                    && m.face != [0, 0]
+                    && w.things.get(*n).is_some_and(|t| t.actor.is_some() && (t.turn.is_some() || t.face != m.face))
+            })
+            .map(|(n, m)| (n.clone(), m.face))
+            .collect();
+        // 镜头跟着玩家，地图小就居中
+        let (px, py) =
+            self.men.get(&self.me).map_or((mw as f32 / 2.0, mh as f32 / 2.0), |m| (m.x * 16.0 + 8.0, m.y * 16.0 + 4.0));
+        let cam = |p: f32, map: i32, view: i32| {
+            if map <= view {
+                (map - view) as f32 / 2.0
+            } else {
+                (p - view as f32 / 2.0).clamp(0.0, (map - view) as f32)
+            }
+        };
+        // 对话记录拉出来的时候，戏往左让
+        let view = self.vw - (self.side / self.k) as i32;
+        let tall = high - FLOOR;
+        let home = (cam(px, mw, view), cam(py, mh, tall));
+        // 说话的人在画面外头，镜头朝他挪一点，玩家还留在画面里；玩家一走就回来
+        let here = |n: &str| self.men.get(n).filter(|m| m.place == place && w.pos_of(n).is_some());
+        if let Some((n, _)) = self
+            .said
+            .iter()
+            .filter(|(n, s)| t < s.till && here(n).is_some())
+            .max_by(|a, b| a.1.born.total_cmp(&b.1.born))
+        {
+            self.focus = Some(n.clone());
+        }
+        let still = self.men.get(&self.me).is_none_or(|m| m.path.is_empty());
+        let to = self.focus.as_deref().filter(|_| still).and_then(here).map_or((0.0, 0.0), |m| {
+            let pan = |home: f32, me: f32, from: f32, to: f32, map: i32, view: i32| {
+                let (map, view) = (map as f32, view as f32);
+                if map <= view {
+                    return 0.0;
+                }
+                let at = home + (from - home).min(0.0) + (to - home - view).max(0.0);
+                at.clamp(me + 24.0 - view, me - 40.0).clamp(0.0, map - view) - home
+            };
+            let (x, y) = (m.x * 16.0 + 8.0, m.y * 16.0 + 16.0);
+            (pan(home.0, px, x - 40.0, x + 40.0, mw, view), pan(home.1, py, y - 56.0, y + 8.0, mh, tall))
+        });
+        if !still {
+            self.focus = None;
+        }
+        let ease = 1.0 - (-dt * 4.0).exp();
+        self.pan.0 += (to.0 - self.pan.0) * ease;
+        self.pan.1 += (to.1 - self.pan.1) * ease;
+        self.cam = (home.0 + self.pan.0, home.1 + self.pan.1);
+        let (cx, cy) = self.cam;
+        let pic = |key: &str, frame: usize, x: f32, y: f32| Pic {
+            key: key.into(),
+            frame,
+            x,
+            y,
+            flip: false,
+            tint: WHITE,
+            spin: 0.0,
+        };
+        self.pics.push(pic(&place, 0, 0.0, 0.0));
+        let mut all: Vec<(f32, String)> = w
+            .present(&place)
+            .into_iter()
+            .filter(|n| {
+                self.men.get(n).is_some_and(|m| {
+                    m.place == place && (!w.things[n].hidden || (w.things[n].over && !m.path.is_empty()))
+                }) && w.pos_of(n).is_some()
+            })
+            .map(|n| {
+                (
+                    self.men[&n].y + deep.get(&n).copied().unwrap_or(0.0) - if w.things[&n].down { 0.3 } else { 0.0 }
+                        + if w.things[&n].over && w.things[&n].front == Some(false) {
+                            -0.01
+                        } else if w.things[&n].actor.is_some()
+                            || !w.things[&n].holder.is_empty()
+                            || w.things.values().any(|t| t.holder == n && t.actor.is_some())
+                        {
+                            0.1
+                        } else {
+                            0.0
+                        },
+                    n,
+                )
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let near = w.beside(&self.me);
+        let mut top = vec![];
+        // 谁站在哪儿：脚底正中、头顶，都是屏幕上的点
+        let mut heads: Vec<(String, f32, f32, f32)> = vec![];
+        for (_, n) in all {
+            let m = &self.men[&n];
+            // 脚底正中
+            let [sx, sy] = w.shift(&n).map(|v| v as f32);
+            let (mut x, mut y) = (m.x * 16.0 + 8.0 + sx, m.y * 16.0 + 15.0 + sy);
+            let (man, held) = (w.things[&n].actor.is_some(), !w.things[&n].holder.is_empty());
+            if w.inner(&n) && m.path.is_empty() {
+                // 在里面，看不见，声音还从那儿出来
+                heads.push((n, x, y - 14.0, y));
+                continue;
+            }
+            if w.things[&n].over && m.path.is_empty() {
+                let [dx, dy] = w.lean_of(&n).0;
+                (x, y) = (x + if m.flip { -dx } else { dx } as f32, y - dy as f32);
+            }
+            let mut tall = 16.0;
+            let bare = !w.art.contains_key(&n);
+            let hand = w.things[&n].hand;
+            if !bare {
+                let (sw, sh) = size(w, &n);
+                // 越倒越快；往背后倒，脸朝上
+                // 早先画成躺着的，就不再放倒一回
+                let a = if sw > sh && (man || w.lying(&n)) { 0.0 } else { m.fall * m.fall };
+                let folk = man || w.lying(&n);
+                let left = !folk || m.flip;
+                let gap = w.bounds(&n).map_or(0.0, |b| (b[0] - b[3]) as f32);
+                let mid = sh / 2.0 + (sw / 2.0 - gap - sh / 2.0) * a;
+                let lift = m.fling.map_or(0.0, |f| (f[2] * std::f32::consts::PI).sin() * (f[3] * 4.0).min(18.0));
+                tall = sh + (sw - sh) * a;
+                y -= lift;
+                if man && m.fall < 0.5 && !w.things[&n].over && (!held || !m.path.is_empty()) {
+                    let k = w.big(&n);
+                    for i in 0..k * 2 - 1 {
+                        self.pics.push(pic("·影", 0, x - 7.0 * k as f32 + 7.0 * i as f32, y - 3.0));
+                    }
+                }
+                // 正面、背影是另外两张；倒下去的时候都用侧面
+                let way = if man && m.fall < 0.05 { m.face[1] } else { 0 };
+                let key = if way == 0 {
+                    n.clone()
+                } else {
+                    format!("{n}{}{}", soapera::art::WAY, if way < 0 { "上" } else { "下" })
+                };
+                self.pics.push(Pic {
+                    flip: (folk || hand) && way == 0 && (!m.flip != (hand && w.mirror(&n))),
+                    spin: if left { 90.0 } else { -90.0 } * a,
+                    ..pic(&key, (t * 4.0) as usize, x - sw / 2.0, y - mid - sh / 2.0)
+                });
+            }
+            let mine = held && w.actor(&w.things[&n].holder).is_some();
+            if !man && !mine {
+                // 能碰的东西隔一会儿闪一下；还没画的就只有这点光
+                let p = (t * 0.45 + (hash(&n) % 97) as f32 / 97.0).fract();
+                if p < 0.16 || bare {
+                    let two = if bare { (t * 3.0) as i32 % 2 == 1 } else { (p / 0.055) as i32 == 1 };
+                    self.pics.push(pic(if two { "·闪2" } else { "·闪1" }, 0, x + 2.0, y - tall + 2.0));
+                }
+            }
+            if man || (near.contains(&n) && !mine) {
+                heads.push((n, x, y - tall.max(10.0) + 1.0, y));
+            }
+        }
+        // 叠在一起的几个人，名字从最高的头顶往上一行一行排，不写在别人脸上
+        for i in 0..heads.len() {
+            let base = |n: &str| {
+                if w.inner(n) || self.men[n].path.last() == Some(&HOP) {
+                    n.to_string()
+                } else {
+                    w.under(n).pop().unwrap_or(n.to_string())
+                }
+            };
+            let root = base(&heads[i].0);
+            if up.is_empty() || heads[..i].iter().any(|h| base(&h.0) == root) {
+                continue;
+            }
+            let mut pile: Vec<usize> = (i..heads.len()).filter(|&j| base(&heads[j].0) == root).collect();
+            pile.sort_by(|&a, &b| heads[a].2.total_cmp(&heads[b].2));
+            let high = heads[pile[0]].2;
+            for (row, j) in pile.into_iter().enumerate() {
+                heads[j].2 = high - row as f32 * 6.0;
+            }
+        }
+        // 先摆刚说的，再摆早一点的；早的要是跟新的压上了就收掉，记录里翻得到
+        let k = self.k;
+        let mut talks: Vec<(f32, usize, String, String)> = vec![];
+        for (i, (n, ..)) in heads.iter().enumerate() {
+            let talk = self.said.get(n).filter(|s| t < s.till);
+            // 轮到他了，话音还没做好，也算在想
+            let think = busy.as_deref() == Some(n)
+                || (t >= self.until && self.cues.front().is_some_and(|c| &c.who == n && c.kind == "说"));
+            if let Some(s) = talk {
+                talks.push((
+                    s.born,
+                    i,
+                    if s.to.is_empty() || s.to == *n { n.clone() } else { format!("{n} → {}", s.to) },
+                    s.text.clone(),
+                ));
+            } else if think {
+                talks.push((-1.0, i, n.clone(), ["·", "· ·", "· · ·"][(t * 2.5) as usize % 3].into()));
+            }
+        }
+        talks.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let boss = self.said.get("导演").filter(|s| t < s.till || w.stopped.is_some()).map(|s| {
+            let (bw, bh) = bubble("", &s.text);
+            let (l, b) = ((self.dir.0 as f32 - 14.0) * k, (self.dir.1 as f32 - 27.0) * k);
+            (s.born, [l, b - bh, l + bw, b])
+        });
+        self.yield_ = false;
+        let (mut full, mut speak) = (vec![], std::collections::HashSet::new());
+        for (born, i, name, text) in talks {
+            let (n, x, head, foot) = &heads[i];
+            let (bw, bh) = bubble(&name, &text);
+            let right = view as f32 * k;
+            let mid = ((x - cx) * k).clamp(bw / 2.0 + 8.0, (right - bw / 2.0 - 8.0).max(bw / 2.0 + 8.0));
+            // 头顶放不下就放脚底下
+            let up = (head - 4.0 - cy) * k - bh >= 8.0;
+            let low = if up { (head - 4.0 - cy) * k } else { (foot - cy) * k + 8.0 + bh };
+            // 人在画面外头，话也留在画面里
+            let floor = ((high - FLOOR) as f32 * k - 4.0).max(bh + 8.0);
+            let out = low > floor || low < bh + 8.0;
+            let low = low.clamp(bh + 8.0, floor);
+            let at = [mid - bw / 2.0, low - bh, mid + bw / 2.0, low];
+            if full.iter().any(|f| hit(f, &at)) {
+                continue;
+            }
+            if let Some((b, _)) = boss.as_ref().filter(|b| hit(&b.1, &at)) {
+                if *b > born {
+                    continue;
+                }
+                self.yield_ = true;
+            }
+            full.push(at);
+            speak.insert(i);
+            if up && !out {
+                top.push(pic("·尖", 0, x - 4.5, head - 4.0));
+            }
+            let n = n.clone();
+            let color = Some(HUES[self.hue(&n)].1);
+            self.labels.push(Label { x: mid / k, y: low / k, text, side: Side::Up, kind: Kind::Bubble, color, name });
+        }
+        for (i, (n, x, head, _)) in heads.iter().enumerate().filter(|(i, _)| !speak.contains(i)) {
+            let _ = i;
+            if w.inner(n) && self.men[n].path.is_empty() {
+                continue;
+            }
+            let (x, y) = (x - cx, head - 1.0 - cy);
+            if y > tall as f32 {
+                continue; // 人在舞台后头，名字也别露出来
+            }
+            let half = n.chars().count() as f32 * FONT / 2.0;
+            if full.iter().any(|f| hit(f, &[x * k - half, y * k - 22.0, x * k + half, y * k])) {
+                continue; // 气泡压着的名字就不写了
+            }
+            let color = if w.things[n].actor.is_some() { Some(HUES[self.hue(n)].0) } else { None };
+            self.labels.push(Label {
+                x,
+                y,
+                text: n.clone(),
+                side: Side::Up,
+                kind: Kind::Name,
+                color,
+                name: String::new(),
+            });
+        }
+        self.floats.retain(|f| t - f.3 < 1.8);
+        for (at, text, col, born) in &self.floats {
+            let (x, y) = self.men.get(at).map_or((self.vw as f32 / 2.0, high as f32 / 2.0), |m| {
+                (m.x * 16.0 + 8.0 + w.shift(at)[0] as f32 - cx, m.y * 16.0 + 12.0 - 24.0 * w.big(at) as f32 - cy)
+            });
+            self.labels.push(Label {
+                x,
+                y: y.min(tall as f32) - (t - born) * 12.0,
+                text: text.clone(),
+                side: Side::Up,
+                kind: Kind::Float,
+                color: Some(*col),
+                name: String::new(),
+            });
+        }
+        self.sparks.retain(|s| t - s.4 < 0.8);
+        for (x, y, vx, vy, born, col) in &self.sparks {
+            let a = t - born;
+            top.push(Pic { tint: *col, ..pic("·花", 0, x + vx * a, y + vy * a + 40.0 * a * a) });
+        }
+        self.pics.append(&mut top);
+        self.magic(w, high, dt);
+        self.said.retain(|n, s| t < s.till + 1.0 || (n == "导演" && w.stopped.is_some()));
+    }
+
+    /// 特效：放一下的、一直挂着的，都画在一张跟地图对齐的画布上
+    fn magic(&mut self, w: &World, high: i32, dt: f32) {
+        if self.casts.is_empty() && w.aura.is_empty() && self.charge.is_none() {
+            return;
+        }
+        let (ox, oy) = (self.cam.0.floor() as i32, self.cam.1.floor() as i32);
+        let mut c = Canvas::new(self.vw + 2, high - FLOOR + 2);
+        let art = |n: &str| w.art.get(n).filter(|a| a.layout.is_none()).map(|a| soapera::tools::paint(w, a, 0));
+        // 脚底正中，和有多高；拿在手里的算在那个人身上
+        let place = w.place_of(&self.me);
+        let foot = |n: &str| {
+            // 整个场面，或者地图上有名字的一处
+            if n == place {
+                return Some((((self.vw / 2) as f32, (high - FLOOR) as f32 * 0.7), 24.0, false, 0));
+            }
+            if let Some(q) = w.layout(&place).filter(|_| !w.things.contains_key(n)).and_then(|l| l.spots.get(n)) {
+                return Some((((q[0] * 16 + 8 - ox) as f32, (q[1] * 16 + 15 - oy) as f32), 16.0, false, 0));
+            }
+            let mut n = n.to_string();
+            while let Some(t) = w.things.get(&n).filter(|t| !t.holder.is_empty() && t.actor.is_none()) {
+                n = t.holder.clone();
+            }
+            self.men.get(&n).filter(|m| m.place == place).map(|m| {
+                (
+                    (m.x * 16.0 + 8.0 + w.shift(&n)[0] as f32 - ox as f32, m.y * 16.0 + 15.0 - oy as f32),
+                    size(w, &n).1,
+                    m.flip,
+                    m.face[1],
+                )
+            })
+        };
+        let mut hits = vec![];
+        let mut one = |name: &str, at: &str, to: &str, t: f32, was: f32| {
+            let made = w.magic.get(name).map(|m| (&m.0, m.1)).or(name.is_empty().then(|| (magic::gather(), Some(0.9))));
+            let (Some((layers, around)), Some((from, tall, flip, up))) = (made, foot(at)) else { return };
+            let man = w.actor(at).is_some();
+            // 没说打谁，就照他脸朝的那边打出去
+            let ahead = if !man {
+                from
+            } else if up != 0 {
+                (from.0, from.1 + up as f32 * 72.0)
+            } else {
+                (from.0 + if flip { -80.0 } else { 80.0 }, from.1)
+            };
+            let (to, to_tall) = foot(to).map_or((ahead, tall), |f| (f.0, f.1));
+            let way = if !man || up == 0 {
+                ""
+            } else if up < 0 {
+                "上"
+            } else {
+                "下"
+            };
+            let body = art(at)
+                .filter(|_| !w.things.get(at).is_some_and(|t| t.down))
+                .map(|(bw, bh, px)| if man { soapera::tools::person(w, &w.art[at], 0, way) } else { (bw, bh, px) });
+            let sc = magic::Scene {
+                from,
+                to,
+                tall,
+                to_tall,
+                body: body.as_ref().map(|(bw, bh, px)| {
+                    (from.0 - *bw as f32 / 2.0, from.1 - *bh as f32, *bw, px.as_slice(), man && up == 0 && !flip)
+                }),
+                art: &art,
+                left: flip,
+                up,
+                view: [(self.vw + 2) as f32, (high - FLOOR + 2) as f32, ox as f32, oy as f32],
+            };
+            magic::draw(layers, t, around, &sc, &mut c);
+            if around.is_none() {
+                hits.extend(magic::beats(layers, was, t).into_iter().cloned());
+            }
+        };
+        if let Some(who) = &self.charge {
+            one("", who, "", self.t, self.t);
+        }
+        for a in &w.aura {
+            one(&a[0], &a[1], "", self.t, self.t);
+        }
+        for x in &mut self.casts {
+            let was = x.3;
+            x.3 += dt;
+            one(&x.0, &x.1, &x.2, x.3, was);
+        }
+        self.casts.retain(|x| w.magic.get(&x.0).is_some_and(|m| x.3 < magic::length(&m.0)));
+        for l in hits {
+            match l["type"].as_str() {
+                Some("震") => self.shake = 0.6,
+                Some("闪") => self.flash = 0.7,
+                _ => {
+                    if let Some(s) = &self.sound {
+                        let k = s.noise(l["sound"].as_str().unwrap_or(""), l["secs"].as_f64().unwrap_or(1.5));
+                        if let Some(Clip::Ready(f, _)) = k.map(|k| s.get(&k)) {
+                            self.play.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        self.glow = Some((c, ox, oy));
+    }
+
+    /// 导演头上的话
+    fn speech(&mut self, w: &World, idle: bool) {
+        let (x, y) = self.dir;
+        // 停下来等玩家的时候，最后那句一直留着，免得他不知道等什么
+        let said = self
+            .said
+            .get("导演")
+            .filter(|s| self.t < s.till || self.front || w.stopped.is_some())
+            .map(|s| (s.text.clone(), s.born));
+        let text = match said {
+            Some(s) => s.0,
+            None if self.front && w.log.is_empty() => "今天想来点什么节目？".into(),
+            None if self.front && w.ended && idle => "落幕了。还想接着演吗？".into(),
+            None => return,
+        };
+        if self.yield_ && !self.front {
+            return;
+        }
+        self.labels.push(Label {
+            x: x as f32 - 14.0,
+            y: y as f32 - 27.0,
+            text,
+            side: Side::Left,
+            kind: Kind::Bubble,
+            color: None,
+            name: String::new(),
+        });
+    }
+}
+/// 账本上的一条，该不该写进对话记录
+fn past(l: &soapera::world::Line) -> Option<Past> {
+    if l.secret {
+        return None;
+    }
+    let (who, kind, text) = match l.kind.as_str() {
+        "说" => (l.who.as_str(), "说", l.text.as_str()),
+        "想做" => (l.who.as_str(), "做", l.text.as_str()),
+        "戏外" => ("你", "说", l.text.as_str()),
+        "导演" | "旁白" => ("导演", "导演", l.text.as_str()),
+        "画面" => ("", "幕", l.text.strip_prefix("拉幕")?.trim()),
+        _ => return None,
+    };
+    Some(Past {
+        who: who.into(),
+        to: if l.kind == "导演" { String::new() } else { l.to.clone() },
+        text: text.into(),
+        kind,
+    })
+}
+const WHITE: [u8; 3] = [255; 3];
+/// 这张画多宽多高
+fn size(w: &World, n: &str) -> (f32, f32) {
+    w.art.get(n).and_then(|a| a.frames.first()).map_or((16.0, 16.0), |f| (f[0].chars().count() as f32, f.len() as f32))
+}

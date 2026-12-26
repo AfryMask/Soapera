@@ -1,0 +1,35 @@
+[package]
+name = "soapera"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+description = "草台班子：你说想玩什么，一帮 AI 当场搭台演给你玩"
+license = "MIT"
+repository = "https://github.com/AfryMask/Soapera"
+readme = "README.md"
+default-run = "soapera"
+publish = false
+
+[dependencies]
+bevy = { version = "=0.20.1", features = ["system_clipboard", "wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tiny_http = "0.12"
+fastrand = "2"
+base64 = "0.22"
+png = "0.18"
+parking_lot = "0.12"
+swash = "0.2.11"
+
+# 自己的代码编得快，依赖编得好
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[lints.clippy]
+# Bevy 的系统、账本里的嵌套表，拆开反而难读
+type_complexity = "allow"
+too_many_arguments = "allow"

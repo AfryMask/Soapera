@@ -1,0 +1,6 @@
+/target
+*.app
+.DS_Store
+# 本机自己的编译设置，比如把 target 放到别处
+/.cargo/
+__pycache__/
