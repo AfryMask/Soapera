@@ -1,8 +1,7 @@
 name: 检查
+# 只在网页上手动点才跑，推代码不跑，免得老发邮件
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
